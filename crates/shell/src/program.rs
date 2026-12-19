@@ -18,6 +18,9 @@ pub struct HostSpawn {
     pub args: Vec<String>,
     /// The directory the program's decision checked.
     pub cwd: PathBuf,
+    /// The read end of a pipe that carries the command's stdin while the spawn runs, or `None`
+    /// for `/dev/null`.
+    pub stdin: Option<std::os::fd::OwnedFd>,
 }
 
 /// The captured result of one host-binary spawn.
@@ -91,6 +94,13 @@ pub(super) fn host_program(
     }
     let path_var = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
     host_program_on(program, cwd, &path_var.to_string_lossy())
+}
+
+/// Whether `name` is a declared bare name whose file is still an executable regular file.
+pub(super) fn declares(declared: &HostPrograms, name: &str) -> bool {
+    declared
+        .get(name)
+        .is_some_and(|declared| is_host_executable(declared))
 }
 
 fn host_program_on(program: &str, cwd: &Path, path_var: &str) -> Option<HostProgram> {

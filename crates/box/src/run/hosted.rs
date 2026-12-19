@@ -40,6 +40,7 @@ use crate::run::broker::BrokerHost;
 use crate::run::broker::complete::{DiscoveryCoordinator, DiscoveryDoor};
 use crate::run::broker::mcp::DiscoveryRegistryHost;
 use crate::run::broker::shell::EgressRouting;
+use crate::run::caller::CallerToken;
 use crate::run::commands::ConfiguredCommands;
 use crate::run::contain::boundary::{
     ApprovedReach, Boundary, EgressMode, Launch, RuntimeReach, ShebangInterpreters, Site,
@@ -49,7 +50,12 @@ use crate::run::lock::{BoxLive, Lock};
 use crate::run::secret_sources::RouteSecrets;
 use crate::run::telemetry;
 
-type RunningPolicy = (Arc<PolicyEngine>, Arc<telemetry::Collector>);
+/// The running engine, its collector, and how its verdicts apply, which a reload keeps.
+type RunningPolicy = (
+    Arc<PolicyEngine>,
+    Arc<telemetry::Collector>,
+    crate::record::config::Enforcement,
+);
 
 static RUNNING_POLICY: Mutex<Option<RunningPolicy>> = Mutex::new(None);
 
@@ -57,19 +63,12 @@ pub(crate) fn reload(sources: &[policy::Policy]) -> Result<(), BoxError> {
     let running = RUNNING_POLICY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (policy, collector) = running.as_ref().ok_or(DaemonError::NotRunning)?;
+    let (policy, collector, enforcement) = running.as_ref().ok_or(DaemonError::NotRunning)?;
+    let identity = telemetry::PolicyIdentity::of(sources);
     let result = policy.reload(sources).map_err(BoxError::from);
-    let subject = telemetry::policy_subject(sources);
     collector.control(match &result {
-        Ok(()) => telemetry::ControlRecord::completed(
-            telemetry::ControlOperation::PolicyInstalled,
-            &subject,
-        ),
-        Err(error) => telemetry::ControlRecord::refused(
-            telemetry::ControlOperation::PolicyRefused,
-            &subject,
-            &error.to_string(),
-        ),
+        Ok(()) => identity.installed(enforcement.as_str()),
+        Err(error) => identity.refused(&error.to_string()),
     });
     result
 }
@@ -79,6 +78,9 @@ pub(crate) fn reload(sources: &[policy::Policy]) -> Result<(), BoxError> {
 pub(crate) struct Attachment {
     /// The proxy's loopback port, which becomes the workload's only route out.
     pub(crate) proxy_port: u16,
+
+    /// This run's caller token, which a gateway-routed process presents to the gateway.
+    pub(crate) caller: CallerToken,
 
     /// This box's telemetry port, which the agent's own instrumentation exports to.
     pub(crate) telemetry_port: u16,
@@ -447,6 +449,7 @@ fn tool_spawner(
             let captured = crate::run::contain::supervise::LeafBox::run(
                 boundary,
                 &layout,
+                spawn.stdin,
                 #[cfg(any(
                     all(target_os = "macos", feature = "native-filesystem-policy"),
                     all(target_os = "linux", feature = "native-filesystem-policy")
@@ -631,7 +634,7 @@ impl McpLeafLauncher {
         &self,
         boundary: Boundary,
     ) -> Result<crate::run::contain::supervise::StreamingLeaf, BoxError> {
-        eprintln!("{}", boundary.disclosure());
+        boundary.disclose();
         crate::run::contain::supervise::LeafBox::spawn_streaming(
             boundary,
             &self.layout,
@@ -706,11 +709,10 @@ pub(crate) struct HostedBox {
     /// The egress gateway. Shutdown joins its listener and connection workers after the broker.
     _proxy: Option<MitmHandle>,
 
-    /// Own the experimental history timer until all event producers have stopped.
-    #[cfg(feature = "experimental-idle-flush")]
+    /// Own the history timer until all event producers have stopped.
     _history_flusher: Option<policy::HistoryFlusher>,
 
-    #[cfg(all(test, feature = "experimental-idle-flush"))]
+    #[cfg(test)]
     history_test_failure: Option<(bool, &'static str)>,
 
     /// This box's collector. Dropped after the gateway, and the drain that precedes teardown is
@@ -745,22 +747,30 @@ impl HostedBox {
             .map(|monitor| monitor.registration())
     }
 
+    /// Open this box's one policy engine, applying its verdicts as `enforcement` says from the
+    /// first decision on.
     pub(crate) fn prepare_policy(
         root: &BoxRoot,
         operator: &policy::Operator,
         sources: Vec<policy::Policy>,
         grammars: policy::ToolGrammars,
+        enforcement: crate::record::config::Enforcement,
     ) -> Result<PolicyEngine, BoxError> {
         let database_path = root.dogwood_database();
         let database = root.open_dogwood_database()?;
-        Ok(PolicyEngine::open_staged_file_with_grammars(
+        let engine = PolicyEngine::open_staged_file_with_grammars(
             operator,
             sources,
             grammars,
             database,
             database_path,
         )?
-        .observed_by(Arc::new(telemetry::PolicyDecisionObserver)))
+        .observed_by(Arc::new(telemetry::PolicyDecisionObserver));
+        Ok(if enforcement.is_log_only() {
+            engine.log_only()
+        } else {
+            engine
+        })
     }
 
     /// `policy`, bound to every `[tool.<name>]` in `record` at the program file `commands` opened
@@ -837,7 +847,6 @@ impl HostedBox {
             std::sync::Arc<crate::run::native_enforcement::EntryGuard>,
         >,
     ) -> Result<Self, BoxError> {
-        #[cfg(feature = "experimental-idle-flush")]
         let history_flusher = {
             let interval = std::time::Duration::from_secs(1);
             policy.set_periodic_history(1_000, interval)?;
@@ -948,26 +957,56 @@ impl HostedBox {
                 Arc::new(move || coordinator.report_finished(DiscoveryDoor::Egress))
             },
         );
+        // Drawn before the limit is raised, so a failed draw leaves the process as it was.
+        let caller = CallerToken::draw()?;
+        // The gateway holds descriptors in this process for every connection in flight, so every
+        // box raises its limit before the gateway accepts. The agent, each tool, and each stdio MCP
+        // server start with the limit the box started with. The raise stays after the secret reads,
+        // because the secret-source programs and `op` have no restore hook. A `credential_process`
+        // helper that the AWS SDK starts later has none either, and starts with the raised limit.
+        crate::run::descriptor_limit::raise();
         let proxy = MitmInterceptor::start_with(
             MitmConfig {
                 intercept_ca_dir: Some(trust.clone()),
+                // The gateway serves only a caller that presents this run's token.
+                expected_token: Some(caller.proxy_credentials()),
                 // The servers the gateway frames are the servers the policy door tracks.
                 mcp_servers: remote_mcp_servers,
                 // The destinations that re-route to a backend.
                 backends: backend_dials,
                 // The hosts whose plain HTTP on port 80 is decided and sent as HTTPS on 443.
                 upgrade_http: record.gateway.upgrade_http.clone(),
+                // The host's own trusted roots, beside the built-in ones.
+                upstream_host_roots: true,
+                // The reserved name of the surrounding OS's loopback, dialed with no DNS lookup.
+                dns_overrides: host_loopback_overrides(),
                 ..MitmConfig::default()
             },
             capabilities,
             // The box every request is judged as, taken from the root this process opened.
-            telemetry::EgressDecisionInterceptor::over(egress_policy),
+            telemetry::EgressDecisionInterceptor::over_reporting(
+                egress_policy,
+                Arc::clone(&recorder),
+                Arc::clone(&catalogs),
+            ),
             Box::new(telemetry::EgressDecisionRecorder::over(Arc::clone(
                 &recorder,
             ))),
             Some(&trust_certificate),
         )
         .map_err(BoxError::from)?;
+        if let Some(roots) = proxy.upstream_host_roots() {
+            ::diagnostics::diag!(
+                B0204,
+                "the egress gateway also trusts {} root certificates from this \
+                 host's trust store for upstream servers ({} ignored)",
+                roots.added,
+                roots.ignored
+            );
+            for error in &roots.errors {
+                ::diagnostics::diag!(B0205, "reading the host's trust store: {error}");
+            }
+        }
         let proxy_port = proxy
             .port()
             .ok_or_else(|| BoxError::from(DaemonError::NoProxyPort))?;
@@ -993,7 +1032,8 @@ impl HostedBox {
         // certificate. With no interception CA there is nothing to trust, so the Shell's network
         // stays off — a fail-closed refusal, never a direct dial around the gateway.
         let egress = trust_bundle.as_ref().map(|bundle| EgressRouting {
-            proxy_target: format!("http://127.0.0.1:{proxy_port}"),
+            // The target carries this run's caller token, which the gateway requires.
+            proxy_target: caller.proxy_url(proxy_port),
             ca_pem: Arc::clone(&bundle.pem),
         });
 
@@ -1009,6 +1049,7 @@ impl HostedBox {
         // from these exact inputs — the same attachment the agent workload uses.
         let attachment = Attachment {
             proxy_port,
+            caller,
             telemetry_port,
             trust_bundle,
             phantoms: workload_environment,
@@ -1046,7 +1087,8 @@ impl HostedBox {
                 Arc::clone(&policy),
                 Arc::clone(&recorder),
                 root.name(),
-                &crate::record::layout::operator_home_directory()?,
+                root.operator_home()
+                    .expect("the box records its operator home"),
                 coordinator_fatal_sender.clone(),
                 #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
                 entry_guard,
@@ -1106,12 +1148,14 @@ impl HostedBox {
             protected_sources,
             std::sync::Arc::clone(approved.commands()),
             std::sync::Arc::clone(approved.installation()),
+            approved.hosted_mount_roots(),
         )?;
         BoxLive::publish(root, proxy_port)?;
         let published = PublishedRecord(root.clone());
         *RUNNING_POLICY
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some((policy, Arc::clone(&collector)));
+            .unwrap_or_else(|error| error.into_inner()) =
+            Some((policy, Arc::clone(&collector), record.enforcement));
         Ok(Self {
             discovery: Some(discovery),
             broker: Some(broker),
@@ -1122,9 +1166,8 @@ impl HostedBox {
             _file_monitor: file_monitor,
             coordinator_fatal,
             _proxy: Some(proxy),
-            #[cfg(feature = "experimental-idle-flush")]
             _history_flusher: Some(history_flusher),
-            #[cfg(all(test, feature = "experimental-idle-flush"))]
+            #[cfg(test)]
             history_test_failure: None,
             _collector: collector,
             attachment,
@@ -1150,6 +1193,7 @@ impl HostedBox {
             &policy::Operator::unanchored(),
             sources,
             policy::ToolGrammars::default(),
+            crate::record::config::Enforcement::Enforce,
         )
         .map(Arc::new)
     }
@@ -1181,17 +1225,18 @@ impl HostedBox {
         drop(self.discovery.take());
         let native = self.stop_native();
         drop(self._proxy.take());
-        #[cfg(feature = "experimental-idle-flush")]
         let history = match self._history_flusher.take() {
-            Some(flusher) if native.is_ok() && !std::thread::panicking() => {
-                flusher.shutdown().map(|_| ()).map_err(BoxError::from)
-            }
-            Some(flusher) => flusher.stop().map(|_| ()).map_err(BoxError::from),
+            Some(flusher) if native.is_ok() && !std::thread::panicking() => flusher
+                .shutdown()
+                .map(|_| ())
+                .map_err(|error| crate::error::Internal::HistoryFlush(error).into()),
+            Some(flusher) => flusher
+                .stop()
+                .map(|_| ())
+                .map_err(|error| crate::error::Internal::HistoryFlush(error).into()),
             None => Ok(()),
         };
-        #[cfg(not(feature = "experimental-idle-flush"))]
-        let history = Ok(());
-        #[cfg(all(test, feature = "experimental-idle-flush"))]
+        #[cfg(test)]
         let history = with_shutdown(
             history,
             match self.history_test_failure.take() {
@@ -1225,12 +1270,10 @@ impl HostedBox {
             .broker
             .as_mut()
             .expect("the broker exists while the box is hosted");
-        #[cfg(feature = "experimental-idle-flush")]
         let history = self
             ._history_flusher
             .as_ref()
             .expect("the history worker exists while the box is hosted");
-        #[cfg(feature = "experimental-idle-flush")]
         let history_failure = history_failed(|| {
             #[cfg(test)]
             if let Some((true, reason)) = self.history_test_failure {
@@ -1242,8 +1285,6 @@ impl HostedBox {
             }
             history.snapshot()
         });
-        #[cfg(not(feature = "experimental-idle-flush"))]
-        let history_failure = std::future::pending::<BoxError>();
         tokio::select! {
             failure = discovery.stopped() => failure,
             failure = broker.stopped() => failure,
@@ -1296,7 +1337,7 @@ fn program_finds_command(
 impl Drop for HostedBox {
     fn drop(&mut self) {
         if let Err(error) = self.shutdown() {
-            eprintln!("strands-box: shutdown failed: {error}");
+            ::diagnostics::diag!(B1001, "shutdown failed: {error}");
         }
     }
 }
@@ -1309,26 +1350,36 @@ pub(crate) fn with_shutdown<T>(
     match (outcome, shutdown) {
         (result, Ok(())) => result,
         (Ok(_), Err(error)) => Err(error),
-        (Err(outcome), Err(shutdown)) => Err(crate::error::SuperviseError::Control {
-            reason: format!("{outcome}; shutdown also failed: {shutdown}"),
+        (Err(outcome), Err(shutdown)) => Err(crate::error::SuperviseError::AlsoShutdown {
+            outcome: Box::new(outcome),
+            shutdown: Box::new(shutdown),
         }
         .into()),
     }
 }
 
-#[cfg(feature = "experimental-idle-flush")]
 async fn history_failed(snapshot: impl Fn() -> policy::HistoryFlushSnapshot) -> BoxError {
     loop {
         let state = snapshot();
         if let Some(error) = state.last_error {
-            return policy::PolicyError::Evaluation(format!(
+            return crate::error::Internal::HistoryFlush(policy::PolicyError::Evaluation(format!(
                 "history flush failed {} time(s): {error}",
                 state.failures
-            ))
+            )))
             .into();
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+}
+
+/// The gateway's fixed address map, which sends the reserved loopback name to `127.0.0.1` alone.
+fn host_loopback_overrides() -> Vec<(String, std::net::IpAddr)> {
+    // Policy decides the name before the map applies, and `127.0.0.1` after it
+    // (docs/design/decisions.md#host-box-internal-names-the-surrounding-oss-loopback).
+    vec![(
+        crate::record::config::egress::HOST_LOOPBACK_NAME.to_string(),
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    )]
 }
 
 /// The PEM label that marks key material, whatever the file is called.
@@ -1366,6 +1417,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reserved_name_maps_to_ipv4_loopback() {
+        assert_eq!(
+            host_loopback_overrides(),
+            vec![(
+                "host.box.internal".to_string(),
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            )]
+        );
+    }
+
+    #[test]
     fn an_uninspectable_trust_directory_is_refused() {
         let home = tempfile::tempdir().expect("operator home");
         let root = crate::record::layout::testing::box_root(home.path(), "trust-inspection");
@@ -1378,6 +1440,7 @@ mod tests {
     /// A record declaring every server named, so each gets an alias.
     fn record_with_mcp(root: &BoxRoot, mcp: Vec<crate::record::config::mcp::McpServer>) -> Record {
         Record {
+            enforcement: Default::default(),
             version: crate::record::config::RECORD_VERSION,
             experimental_features: Default::default(),
             file_attributes: false,
@@ -1390,6 +1453,7 @@ mod tests {
             policy: None,
             agent: Some(ProcessSpec {
                 file_watching: false,
+                mach: Default::default(),
                 native_filesystem_policy: None,
                 command: vec!["/bin/sh".to_string()],
                 workspace: None,
@@ -1461,6 +1525,7 @@ mod tests {
                 text: text.to_string(),
             }],
             grammars,
+            crate::record::config::Enforcement::Enforce,
         )
         .expect("the policy opens");
         HostedBox::bind_tool_grammars(engine, record, commands, search_path)
@@ -2192,6 +2257,7 @@ permit (principal, action == alpha::Action::"read", resource);"#
             &policy::Operator::unanchored(),
             sources,
             policy::ToolGrammars::default(),
+            crate::record::config::Enforcement::Enforce,
         )
         .map(Arc::new)
         .expect("the staged authority opens");
@@ -2219,7 +2285,6 @@ permit (principal, action == alpha::Action::"read", resource);"#
         (hosted, collector, policy)
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hosted_idle_timer_flushes_pending_history_without_shutdown() {
         const SOURCE: &str = r#"
@@ -2339,7 +2404,6 @@ when temporal {
             .expect("explicit hosted shutdown succeeds");
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hosted_shutdown_flushes_pending_history_without_dropping_the_engine() {
         const SOURCE: &str = r#"
@@ -2373,9 +2437,7 @@ when temporal {
             .shutdown()
             .expect("initial flush");
         let hour = std::time::Duration::from_secs(3600);
-        engine
-            .set_periodic_history(u32::MAX, hour)
-            .expect("submissions cannot trigger a flush");
+        // Delay only the timer. Keep the persistence thresholds selected by HostedBox::open.
         hosted._history_flusher = Some(
             engine
                 .start_history_flusher(hour)
@@ -2402,6 +2464,8 @@ when temporal {
             std::fs::read(&file).expect("permitted read"),
             b"read marker"
         );
+        // The outcome will be the only pending event until shutdown, regardless of elapsed time.
+        engine.flush_history().expect("persist the read request");
         engine
             .record(
                 &governed,
@@ -2427,10 +2491,6 @@ when temporal {
                 .0
                 .is_allow()
         };
-        assert!(
-            !allows_write(&engine),
-            "the live history must contain the read"
-        );
         let recover_copy = |name: &str| {
             let copied = operator.path().join(name);
             std::fs::copy(root.dogwood_database(), &copied).expect("copy the persisted database");
@@ -2454,6 +2514,10 @@ when temporal {
             !allows_write(&recover_copy("after.redb")),
             "shutdown must persist the read before engine Drop"
         );
+        assert!(
+            !allows_write(&engine),
+            "the live history must contain the read"
+        );
         assert_eq!(
             Arc::strong_count(&engine),
             1,
@@ -2462,7 +2526,6 @@ when temporal {
         hosted.shutdown().expect("shutdown is idempotent");
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reported_history_failure_stops_the_supervised_workload() {
         let workload = supervised_workload_with(HELD_GROUP, 2, |hosted| {
@@ -2488,7 +2551,6 @@ when temporal {
         );
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_final_history_failure_overrides_a_successful_workload_exit() {
         let workload = supervised_workload_with(
@@ -2538,6 +2600,44 @@ when temporal {
         );
     }
 
+    /// Run in a child process, so the lowered and the raised limit stay out of the test binary.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "run by a_box_without_ingress_raises_its_descriptor_limit"]
+    async fn raised_limit_without_ingress_child() {
+        use crate::run::descriptor_limit::testing::{lower_soft_limit, soft_limit};
+
+        lower_soft_limit(256);
+        let inherited = soft_limit();
+        let operator = tempfile::tempdir().expect("operator home");
+        let root = crate::record::layout::testing::box_root(operator.path(), "codex");
+        let record = record_with_mcp(&root, Vec::new());
+        let agent = record.agent.as_ref().expect("the record has an agent");
+        assert!(agent.ingress.is_empty(), "the box declares no ingress");
+
+        let _hosted = open_hosted(&operator, &root, &record);
+        let held = soft_limit();
+        // What `raise` reaches on this host: a second call changes nothing once the box raised it.
+        let reachable = crate::run::descriptor_limit::raise().expect("the limit is read");
+        if reachable == inherited {
+            println!("skipping: the hard limit is {inherited}, so nothing can be raised");
+            return;
+        }
+        assert_eq!(
+            held, reachable,
+            "the box holds the raised limit once its gateway is up, not the {inherited} it \
+             started with"
+        );
+    }
+
+    /// **A box with no `[[agent.ingress]]` entry raises its open-file limit**, because the gateway
+    /// holds descriptors for every connection in flight.
+    #[test]
+    fn a_box_without_ingress_raises_its_descriptor_limit() {
+        crate::run::descriptor_limit::testing::run_child(
+            "run::hosted::tests::raised_limit_without_ingress_child",
+        );
+    }
+
     /// **Opening the box judges every process table's reach once**, so a tool spawn acts on what
     /// this run approved and a grant that cannot be judged refuses the box before the agent starts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2549,6 +2649,7 @@ when temporal {
         std::fs::create_dir(&vendor).expect("a readable tree");
         let tool = |read: PathBuf| ProcessSpec {
             file_watching: false,
+            mach: Default::default(),
             native_filesystem_policy: None,
             command: vec!["/bin/sh".to_string()],
             workspace: None,
@@ -2589,6 +2690,7 @@ when temporal {
             &policy::Operator::unanchored(),
             Vec::new(),
             policy::ToolGrammars::default(),
+            crate::record::config::Enforcement::Enforce,
         )
         .map(Arc::new)
         .expect("an empty authority opens");
@@ -2632,6 +2734,7 @@ when temporal {
             "gone".to_string(),
             ProcessSpec {
                 file_watching: false,
+                mach: Default::default(),
                 native_filesystem_policy: None,
                 command: vec![home.join("bin/gone").display().to_string()],
                 workspace: None,
@@ -3442,6 +3545,7 @@ while :; do :; done"#
     fn selection_attachment() -> Attachment {
         Attachment {
             proxy_port: 41080,
+            caller: CallerToken::fixed("selection"),
             telemetry_port: 44318,
             trust_bundle: None,
             phantoms: Vec::new(),
@@ -3564,6 +3668,7 @@ while :; do :; done"#
                     invoked: PathBuf::from("/bin/sh"),
                     args,
                     cwd: checked,
+                    stdin: None,
                 }))
                 .err()
                 .expect("the changed directory must refuse the launch");
@@ -3580,6 +3685,7 @@ while :; do :; done"#
     fn selection_record(tools: &[(&str, &[&str])]) -> Record {
         let spec = |command: &[&str]| ProcessSpec {
             file_watching: false,
+            mach: Default::default(),
             native_filesystem_policy: None,
             command: command.iter().map(|part| (*part).to_string()).collect(),
             workspace: None,
@@ -3591,6 +3697,7 @@ while :; do :; done"#
         };
         let agent = spec(&["/bin/sh"]);
         Record {
+            enforcement: Default::default(),
             version: crate::record::config::RECORD_VERSION,
             experimental_features: Default::default(),
             file_attributes: false,
@@ -4281,6 +4388,7 @@ while :; do :; done"#
         let workspace = root_path.join("workspace");
         let mut tool = ProcessSpec {
             file_watching: false,
+            mach: Default::default(),
             native_filesystem_policy: None,
             command: vec!["/bin/sh".to_string()],
             workspace: None,

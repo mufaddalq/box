@@ -3,8 +3,9 @@
 //! A declared target REPLACES the box's default destination, so this module owns both halves — what
 //! an operator may write, and the collector request a run builds from what was stored.
 //!
-//! An absent `include` means every signal, so a target receives the harness's own spans, logs and
-//! metrics without naming one. The five words below are how an operator NARROWS that.
+//! An absent `include` means every signal except `mcp_tool_calls`, so a target receives the harness's own
+//! spans, logs and metrics without naming one, and a tool call's values only when it names the word.
+//! The six words below are how an operator narrows or extends that.
 //!
 //! The `telemetry` crate's own items are imported by name rather than qualified, because this module
 //! shares its spelling and `telemetry::Signal` would read as `self::Signal`.
@@ -91,7 +92,7 @@ const SIGNING_SCHEMES: [&str; 2] = [AWS_REFERENCE, CREDSD_REFERENCE];
 /// The scheme of a credential signed from an AWS profile.
 const AWS_REFERENCE: &str = "aws://";
 
-/// The scheme of a credential signed from a `credsd` environment.
+/// The scheme of a credential that credsd vends.
 const CREDSD_REFERENCE: &str = "credsd://";
 
 /// The user half a Basic-auth phantom is presented under. The vault reads only the password half.
@@ -114,6 +115,8 @@ pub(crate) enum SignalGroup {
     Logs,
     /// The agent's own metrics.
     Metrics,
+    /// Each MCP tool call's own arguments, and how it ended.
+    McpToolCalls,
 }
 
 impl SignalGroup {
@@ -125,17 +128,19 @@ impl SignalGroup {
             Self::Trace => vec![Signal::AgentTrace, Signal::ControlPlane],
             Self::Logs => vec![Signal::AgentLogs, Signal::McpUnmatched],
             Self::Metrics => vec![Signal::AgentMetrics],
+            Self::McpToolCalls => vec![Signal::McpToolCalls],
         }
     }
 
     /// Every word an operator may write, for a refusal that lists them.
-    fn every() -> [Self; 5] {
+    fn every() -> [Self; 6] {
         [
             Self::Deny,
             Self::Permit,
             Self::Trace,
             Self::Logs,
             Self::Metrics,
+            Self::McpToolCalls,
         ]
     }
 
@@ -147,6 +152,7 @@ impl SignalGroup {
             Self::Trace => "trace",
             Self::Logs => "logs",
             Self::Metrics => "metrics",
+            Self::McpToolCalls => "mcp_tool_calls",
         }
     }
 }
@@ -245,12 +251,50 @@ pub(crate) struct TelemetryEntry {
     pub(crate) region: Option<String>,
 }
 
+impl TelemetryEntry {
+    /// A `file` target at `destination` naming `include`, with every other key absent.
+    #[cfg(test)]
+    pub(crate) fn file(destination: &str, include: Option<Vec<SignalGroup>>) -> Self {
+        Self {
+            kind: TelemetryKind::File,
+            destination: destination.to_string(),
+            include,
+            secret: None,
+            accepts: None,
+            headers: None,
+            log_group: None,
+            log_stream: None,
+            project: None,
+            region: None,
+        }
+    }
+
+    /// Where this target sends records, as a disclosure names it: its destination, or its kind
+    /// when the kind supplies the address.
+    pub(crate) fn shown_destination(&self) -> String {
+        let destination = self.destination.trim();
+        if destination.is_empty() {
+            format!("the {} endpoint", self.kind.spelling())
+        } else {
+            destination.to_string()
+        }
+    }
+
+    /// Whether this target names `mcp_tool_calls`, the only way it receives a tool call's values.
+    pub(crate) fn takes_tool_calls(&self) -> bool {
+        self.include
+            .iter()
+            .flatten()
+            .any(|group| *group == SignalGroup::McpToolCalls)
+    }
+}
+
 /// Which secret a telemetry target attaches, and under which header.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TelemetrySecret {
     /// The secret to attach, as a URI: `env://NAME`, `secret://NAME`, `aws://PROFILE`,
-    /// `credsd://ENVIRONMENT`, or a reference in a declared scheme.
+    /// `credsd://CREDENTIAL`, or a reference in a declared scheme.
     #[serde(rename = "ref")]
     pub(crate) reference: String,
 
@@ -366,10 +410,9 @@ fn telemetry_secret_uri(reference: &str, sources: &DeclaredSources) -> Result<St
     } else {
         return Err(format!(
             "`secret.ref` names no scheme this box reads; write `{ENV_SCHEME}NAME`, \
-             `{TELEMETRY_ALIAS_SCHEME}NAME`, `aws://profile`, `credsd://environment`, or a \
-             reference in a scheme that a `[secret-source.<scheme>]` table declares (macOS \
-             only), never the value itself. The value is deliberately not echoed here, in case \
-             it is one"
+             `{TELEMETRY_ALIAS_SCHEME}NAME`, `aws://profile`, `credsd://credential`, or a \
+             reference in a scheme that a `[secret-source.<scheme>]` table declares, never the \
+             value itself. The value is deliberately not echoed here, in case it is one"
         ));
     };
     if let Some(name) = uri.strip_prefix(ENV_SCHEME)
@@ -426,10 +469,10 @@ fn target_for(
     Ok(target)
 }
 
-/// The header CloudWatch Logs reads the log group from.
+/// The header a CloudWatch endpoint reads the log group from.
 const LOG_GROUP_HEADER: &str = "x-aws-log-group";
 
-/// The header CloudWatch Logs reads the log stream from.
+/// The header a CloudWatch endpoint reads the log stream from.
 const LOG_STREAM_HEADER: &str = "x-aws-log-stream";
 
 /// The longest log group or log stream name CloudWatch Logs accepts.
@@ -554,10 +597,6 @@ fn expanded(entry: &TelemetryEntry) -> Result<TelemetryEntry, String> {
                 ));
             }
             let logs = kind == TelemetryKind::CloudwatchLogs;
-            if !logs {
-                not_here("log_group", entry.log_group.is_some())?;
-                not_here("log_stream", entry.log_stream.is_some())?;
-            }
             let region = entry.region.as_deref().map(str::trim).unwrap_or_default();
             let region_is_valid = (1..=MAXIMUM_REGION).contains(&region.len())
                 && region
@@ -576,15 +615,17 @@ fn expanded(entry: &TelemetryEntry) -> Result<TelemetryEntry, String> {
             {
                 return Err(format!(
                     "a `{}` target is signed with SigV4, so `secret.ref` names `aws://profile` or \
-                     `credsd://environment`",
+                     `credsd://credential`",
                     kind.spelling()
                 ));
             }
             let mut headers = BTreeMap::new();
-            let (service, payload) = if logs {
+            if logs || entry.log_group.is_some() || entry.log_stream.is_some() {
                 let (group, stream) = log_names(entry)?;
                 headers.insert(LOG_GROUP_HEADER.to_string(), group);
                 headers.insert(LOG_STREAM_HEADER.to_string(), stream);
+            }
+            let (service, payload) = if logs {
                 ("logs", Payload::Logs)
             } else {
                 ("xray", Payload::Traces)
@@ -649,11 +690,16 @@ fn vendor_target(
     }
 }
 
-/// A `cloudwatch_logs` target's group and stream, checked against CloudWatch Logs' naming rules.
+/// A CloudWatch target's group and stream, checked against CloudWatch Logs' naming rules.
 fn log_names(entry: &TelemetryEntry) -> Result<(String, String), String> {
     let (Some(group), Some(stream)) = (entry.log_group.as_deref(), entry.log_stream.as_deref())
     else {
-        return Err("a `cloudwatch_logs` target needs `log_group` and `log_stream`".to_string());
+        return Err(if entry.kind == TelemetryKind::CloudwatchLogs {
+            "a `cloudwatch_logs` target needs `log_group` and `log_stream`".to_string()
+        } else {
+            "a `cloudwatch_traces` target names `log_group` and `log_stream` together, or neither"
+                .to_string()
+        });
     };
     let (group, stream) = (group.trim(), stream.trim());
     let group_is_valid = (1..=MAXIMUM_LOG_NAME).contains(&group.len())
@@ -813,22 +859,22 @@ pub(crate) fn config_for(
     Ok(request)
 }
 
-/// Every distinct `credsd://` environment the telemetry targets sign with, in declaration order.
+/// Every distinct `credsd://` credential the telemetry targets sign with, in declaration order.
 /// The startup preflight checks these with the egress ones.
-pub(crate) fn credsd_environments(targets: &BTreeMap<String, TelemetryEntry>) -> Vec<&str> {
-    let mut environments: Vec<&str> = Vec::new();
+pub(crate) fn credsd_credentials(targets: &BTreeMap<String, TelemetryEntry>) -> Vec<&str> {
+    let mut credentials: Vec<&str> = Vec::new();
     for entry in targets.values() {
-        if let Some(environment) = entry
+        if let Some(credential) = entry
             .secret
             .as_ref()
             .and_then(|secret| secret.reference.trim().strip_prefix(CREDSD_REFERENCE))
-            && !environment.is_empty()
-            && !environments.contains(&environment)
+            && !credential.is_empty()
+            && !credentials.contains(&credential)
         {
-            environments.push(environment);
+            credentials.push(credential);
         }
     }
-    environments
+    credentials
 }
 
 /// Sign one request for each `aws://` target, and send none, so a profile that cannot sign stops
@@ -966,7 +1012,6 @@ pub(crate) fn checked(
                 refuse_a_credential_header(headers, placement.as_ref())
                     .map_err(|reason| refuse(name, reason))?;
             }
-
             // **Every remaining rule belongs to the collector, so ask it rather than restate it.**
             // Two copies disagreed on `HTTPS://`, so `configure` refused what `run` accepted. The
             let probe = target_for(
@@ -987,6 +1032,14 @@ pub(crate) fn checked(
         accepted.insert(name.clone(), entry.clone());
     }
     Ok(accepted)
+}
+
+/// Whether an authored `[telemetry]` table names `mcp_tool_calls`, which an older build cannot honour.
+///
+/// Called before the targets are checked, so it reads the tables as authored; a table `checked`
+/// refuses fails the whole file there.
+pub(crate) fn names_tool_calls(telemetry: &BTreeMap<String, TelemetryEntry>) -> bool {
+    telemetry.values().any(TelemetryEntry::takes_tool_calls)
 }
 
 #[cfg(test)]
@@ -1120,9 +1173,9 @@ mod tests {
             assert_eq!(
                 refusal,
                 "`secret.ref` names no scheme this box reads; write `env://NAME`, \
-                 `secret://NAME`, `aws://profile`, `credsd://environment`, or a reference in a \
-                 scheme that a `[secret-source.<scheme>]` table declares (macOS only), never \
-                 the value itself. The value is deliberately not echoed here, in case it is one"
+                 `secret://NAME`, `aws://profile`, `credsd://credential`, or a reference in a \
+                 scheme that a `[secret-source.<scheme>]` table declares, never the value \
+                 itself. The value is deliberately not echoed here, in case it is one"
             );
         }
         assert!(
@@ -1202,6 +1255,21 @@ mod tests {
             "invalid `[telemetry.otlp]` target: the variable OP_SERVICE_ACCOUNT_TOKEN is a \
              credential of the secret source `op` (its `pass-secret-env` names it), so no env:// or secret:// \
              reference can read it"
+        );
+    }
+
+    /// **A telemetry target takes no `secret.type`**: a `credsd://` telemetry secret always signs
+    /// with AWS credentials, so a token type is refused as an unknown key.
+    #[test]
+    fn a_telemetry_target_takes_no_secret_type() {
+        let error = toml::from_str::<TelemetryEntry>(
+            "kind = \"cloudwatch_traces\"\nregion = \"us-west-2\"\n\
+             secret.ref = \"credsd://box-e2e\"\nsecret.type = \"token\"\n",
+        )
+        .expect_err("a telemetry secret has no type key");
+        assert!(
+            error.to_string().contains("unknown field `type`"),
+            "{error}"
         );
     }
 
@@ -1338,13 +1406,15 @@ mod tests {
         assert!(refusal.to_string().contains("decisions"), "{refusal}");
     }
 
-    /// **`trace` names both the agent's spans and the control plane**, so neither is selectable on
-    /// its own, and the five words together name every signal the box files.
+    /// `trace` names both the agent's spans and the control plane, so neither is selectable on
+    /// its own, and the six words together name every signal the box files.
     ///
-    /// `logs` and `metrics` are separate words rather than part of `trace`, because a harness log is
-    /// not a span and an operator narrowing to spans must not silently also take metrics.
+    /// `logs` and `metrics` are separate words rather than part of `trace`, because a harness log
+    /// is not a span and an operator narrowing to spans must not silently also take metrics.
+    /// `mcp_tool_calls` is its own word, and the only way a target receives tool-call records, because
+    /// their values are in clear text.
     #[test]
-    fn the_five_words_expand_through_the_production_path() {
+    fn the_six_words_expand_through_the_production_path() {
         assert_eq!(
             signals_for(&[SignalGroup::Deny]),
             vec![Signal::PolicyDenied]
@@ -1365,20 +1435,64 @@ mod tests {
             signals_for(&[SignalGroup::Metrics]),
             vec![Signal::AgentMetrics]
         );
+        assert_eq!(
+            signals_for(&[SignalGroup::McpToolCalls]),
+            vec![Signal::McpToolCalls]
+        );
 
         // Every signal is reachable through an include word.
         let every = signals_for(&SignalGroup::every());
         assert_eq!(every.len(), Signal::every().len(), "{every:?}");
     }
 
+    /// A target whose `include` names `mcp_tool_calls` receives the signal, and one whose `include`
+    /// leaves it out does not.
+    #[test]
+    fn an_include_list_selects_or_leaves_out_tool_calls() {
+        let entry =
+            |include: Option<Vec<SignalGroup>>| TelemetryEntry::file("/tmp/records.jsonl", include);
+        let naming = target_for(
+            &entry(Some(vec![SignalGroup::McpToolCalls])),
+            None,
+            Path::new("/var/lib/boxes/codex"),
+            None,
+        )
+        .expect("the entry is well formed");
+        assert_eq!(naming.signals(), &[Signal::McpToolCalls]);
+        let other = target_for(
+            &entry(Some(vec![SignalGroup::Deny])),
+            None,
+            Path::new("/var/lib/boxes/codex"),
+            None,
+        )
+        .expect("the entry is well formed");
+        assert!(!other.signals().contains(&Signal::McpToolCalls));
+    }
+
+    /// A record that stores a target naming `mcp_tool_calls` carries `TOOL_CALLS_RECORD_VERSION`, so
+    /// an older build refuses the box rather than resuming it with values silently dropped.
+    #[test]
+    fn names_tool_calls_finds_only_a_target_naming_the_word() {
+        let telemetry = BTreeMap::from([(
+            "decisions".to_string(),
+            TelemetryEntry::file("/tmp/records.jsonl", Some(vec![SignalGroup::McpToolCalls])),
+        )]);
+        assert!(names_tool_calls(&telemetry));
+        let other = BTreeMap::from([(
+            "decisions".to_string(),
+            TelemetryEntry::file("/tmp/records.jsonl", Some(vec![SignalGroup::Deny])),
+        )]);
+        assert!(!names_tool_calls(&other));
+    }
+
     /// **An absent `include` takes every signal**, so an operator who names nothing still receives
-    /// the harness's own logs and metrics.
+    /// the harness's own logs and metrics, and never a tool call, whose values are in clear text.
     ///
     /// Read through `target_for`, which is the one path a run takes, rather than through
     /// `Signal::default_signals` — the box could otherwise call `receiving` with a narrower set and
     /// this assertion would still pass.
     #[test]
-    fn an_absent_include_takes_every_signal() {
+    fn an_absent_include_takes_every_signal_but_tool_calls() {
         let entry = TelemetryEntry {
             kind: TelemetryKind::File,
             destination: "/tmp/records.jsonl".to_string(),
@@ -1395,9 +1509,13 @@ mod tests {
             .expect("the entry is well formed");
         assert_eq!(
             target.signals().len(),
-            Signal::every().len(),
-            "an absent include must reach every signal: {:?}",
+            Signal::every().len() - 1,
+            "an absent include must reach every signal but mcp_tool_calls: {:?}",
             target.signals()
+        );
+        assert!(
+            !target.signals().contains(&Signal::McpToolCalls),
+            "a tool call reaches only a target that names mcp_tool_calls"
         );
         for expected in [
             Signal::AgentLogs,
@@ -1416,7 +1534,7 @@ mod tests {
     /// **An empty `include` and a repeated word are both refused in the operator's own vocabulary**,
     /// because the collector's own messages name the record spellings instead.
     #[test]
-    fn an_empty_or_repeated_include_is_refused_naming_the_five_words() {
+    fn an_empty_or_repeated_include_is_refused_naming_the_six_words() {
         let entry = |include: Vec<SignalGroup>| TelemetryEntry {
             kind: TelemetryKind::File,
             destination: "/tmp/records.jsonl".to_string(),
@@ -1438,7 +1556,14 @@ mod tests {
         .expect_err("an empty include names no signal")
         .to_string();
         assert!(empty.contains("no signal"), "{empty}");
-        for word in ["deny", "permit", "trace", "logs", "metrics"] {
+        for word in [
+            "deny",
+            "permit",
+            "trace",
+            "logs",
+            "metrics",
+            "mcp_tool_calls",
+        ] {
             assert!(
                 empty.contains(word),
                 "the refusal must list {word}, which an operator may write: {empty}"
@@ -1642,6 +1767,56 @@ secret.ref = "aws://runtime"
         );
     }
 
+    /// **A `cloudwatch_traces` target that names a log group and stream sends both as headers.**
+    #[test]
+    fn a_cloudwatch_traces_target_routes_to_a_named_log_group() {
+        let stored = checked(
+            &parsed(
+                "[telemetry.x]\nkind = \"cloudwatch_traces\"\nregion = \"us-west-2\"\n\
+                 log_group = \"/aws/agents/runtime-a\"\nlog_stream = \"spans\"\n\
+                 secret.ref = \"aws://p\"\n",
+            ),
+            Path::new("/var/lib/boxes/codex"),
+            &DeclaredSources::none(),
+        )
+        .expect("accepted");
+        assert_eq!(
+            stored["x"],
+            TelemetryEntry {
+                kind: TelemetryKind::Otlp,
+                destination: "https://xray.us-west-2.amazonaws.com".to_string(),
+                include: None,
+                secret: Some(TelemetrySecret {
+                    reference: "aws://p".to_string(),
+                    header: None,
+                    prefix: None,
+                    placement: None,
+                }),
+                accepts: Some(vec![Payload::Traces]),
+                headers: Some(BTreeMap::from([
+                    (
+                        "x-aws-log-group".to_string(),
+                        "/aws/agents/runtime-a".to_string()
+                    ),
+                    ("x-aws-log-stream".to_string(), "spans".to_string()),
+                ])),
+                log_group: None,
+                log_stream: None,
+                project: None,
+                region: None,
+            }
+        );
+        assert_eq!(
+            checked(
+                &stored,
+                Path::new("/var/lib/boxes/codex"),
+                &DeclaredSources::none()
+            )
+            .expect("accepted"),
+            stored
+        );
+    }
+
     /// **A vendor kind refuses every field it sets, and every field it lacks**, naming the field.
     #[test]
     fn a_vendor_kind_refuses_what_it_sets_or_lacks() {
@@ -1689,7 +1864,19 @@ secret.ref = "aws://runtime"
             ),
             (
                 "kind = \"cloudwatch_traces\"\nregion = \"us-west-2\"\nlog_group = \"g\"\nsecret.ref = \"aws://p\"\n",
-                "`log_group` does not apply",
+                "names `log_group` and `log_stream` together, or neither",
+            ),
+            (
+                "kind = \"cloudwatch_traces\"\nregion = \"us-west-2\"\nlog_stream = \"spans\"\nsecret.ref = \"aws://p\"\n",
+                "names `log_group` and `log_stream` together, or neither",
+            ),
+            (
+                "kind = \"cloudwatch_traces\"\nregion = \"us-west-2\"\nlog_group = \"a b\"\nlog_stream = \"spans\"\nsecret.ref = \"aws://p\"\n",
+                "not a CloudWatch Logs group name",
+            ),
+            (
+                "kind = \"cloudwatch_traces\"\nregion = \"us-west-2\"\nlog_group = \"g\"\nlog_stream = \"a*b\"\nsecret.ref = \"aws://p\"\n",
+                "not a CloudWatch Logs stream name",
             ),
             (
                 "kind = \"otlp\"\ndestination = \"https://example.com\"\nregion = \"us-west-2\"\n",
@@ -1794,9 +1981,9 @@ secret.ref = "aws://runtime"
         assert!(refused.contains("cannot sign"), "{refused}");
     }
 
-    /// **The preflight sees each distinct `credsd://` environment a telemetry target signs with.**
+    /// **The preflight sees each distinct `credsd://` credential a telemetry target signs with.**
     #[test]
-    fn the_credsd_environments_are_the_distinct_signing_ones() {
+    fn the_credsd_credentials_are_the_distinct_signing_ones() {
         let target = |reference: &str| TelemetryEntry {
             kind: TelemetryKind::Otlp,
             destination: "https://xray.us-west-2.amazonaws.com".to_string(),
@@ -1821,7 +2008,7 @@ secret.ref = "aws://runtime"
             ("d".to_string(), target("aws://default")),
             ("e".to_string(), target("env://KEY")),
         ]);
-        assert_eq!(credsd_environments(&targets), ["prod", "dev"]);
+        assert_eq!(credsd_credentials(&targets), ["prod", "dev"]);
     }
 
     /// **A credential destination is a host with a port**: a name, an IPv4 address, or an IPv6

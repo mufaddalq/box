@@ -6,12 +6,16 @@ mod host;
 
 use std::collections::HashMap;
 
+use credentials::{DestinationPattern, ResponseRedactor};
+
 pub use credential::CredentialCapability;
 pub use host::{is_bindable_host, normalize_host};
 
-#[cfg(feature = "tls-intercept")]
-use crate::boundary::HeaderMap;
-use crate::boundary::{InterceptedRequest, InterceptedResponse, Mutation, MutationTarget, Target};
+use zeroize::Zeroizing;
+
+use crate::boundary::{
+    HeaderMap, InterceptedRequest, InterceptedResponse, Mutation, MutationTarget, Target,
+};
 use crate::error::{ProxyError, Result};
 // `BackendDial` lives in the `tls-intercept`-gated `intercept::mitm` module, and the backend
 // signature pass that uses it runs only there, so keep this socket-free module buildable with
@@ -24,6 +28,87 @@ use crate::intercept::mitm::BackendDial;
 /// egress.
 type Outcome = std::result::Result<Vec<Mutation>, String>;
 
+/// Whether the caller can retain the response scrubbers from the attachments it applies.
+#[derive(Clone, Copy)]
+enum RequestMode {
+    Unpaired,
+    #[cfg(feature = "tls-intercept")]
+    Paired,
+}
+
+/// The response checks from the capabilities matched by this exchange's request.
+pub(crate) enum ExchangeResponse {
+    Unmatched,
+    Matched(Vec<ResponseRedactor>),
+}
+
+impl ExchangeResponse {
+    fn capture(&mut self, redactor: Option<ResponseRedactor>) {
+        match self {
+            Self::Unmatched => *self = Self::Matched(redactor.into_iter().collect()),
+            Self::Matched(redactors) => redactors.extend(redactor),
+        }
+    }
+
+    /// Add the response checks of a request edit made after the request leg, such as the backend
+    /// signature of a re-route.
+    #[cfg(feature = "tls-intercept")]
+    pub(crate) fn extend(&mut self, redactors: Vec<ResponseRedactor>) {
+        for redactor in redactors {
+            self.capture(Some(redactor));
+        }
+    }
+
+    /// Apply the header checks to a response with `status`, and return its body checks.
+    #[cfg(feature = "tls-intercept")]
+    pub(crate) fn controls(
+        self,
+        status: u16,
+        headers: &mut HeaderMap,
+    ) -> std::result::Result<ResponseControls, String> {
+        let Self::Matched(redactors) = self else {
+            return Ok(ResponseControls::default());
+        };
+        // Some forms are scanned only in an error response, where an upstream echoes the request.
+        let redactors: Vec<ResponseRedactor> = redactors
+            .into_iter()
+            .filter_map(|redactor| redactor.for_status(status))
+            .collect();
+        let requires_empty_body = credential::content_encoding(headers).is_some();
+        let edits = header_edits(&redactors, headers);
+        let mut scratch = Target::new("", 0);
+        for mutation in fold(vec![Ok(edits)])? {
+            mutation.apply(headers, &mut scratch);
+        }
+        Ok(ResponseControls {
+            redactors,
+            requires_empty_body,
+        })
+    }
+}
+
+/// One edit per header value that any of `redactors` finds a secret in, each masked against the
+/// original value so overlapping secrets of several credentials leave no fragment.
+fn header_edits(redactors: &[ResponseRedactor], headers: &HeaderMap) -> Vec<Mutation> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            ResponseRedactor::redact_header_all(redactors, value).map(|value| Mutation::SetHeader {
+                name: name.to_string(),
+                value: Zeroizing::new(value),
+            })
+        })
+        .collect()
+}
+
+/// The host half of `pattern` as written, without its port or path, so a wildcard keeps its `*`.
+#[cfg(feature = "tls-intercept")]
+fn written_host(pattern: &credentials::DestinationPattern) -> String {
+    let written = pattern.as_written();
+    let end = written.find([':', '/']).unwrap_or(written.len());
+    written[..end].to_string()
+}
+
 /// The body checks retained after response-header edits have passed the capability fold.
 #[cfg(feature = "tls-intercept")]
 #[derive(Debug, Default)]
@@ -32,14 +117,16 @@ pub(crate) struct ResponseControls {
     pub(crate) requires_empty_body: bool,
 }
 
-/// The credential capabilities the gateway applies, at most one per destination pattern.
+/// The credential capabilities the gateway applies. Several capabilities on one destination pattern
+/// are the credentials of one route, each with its own vault.
 #[derive(Default)]
 pub struct CapabilitySet {
     credentials: Vec<CredentialCapability>,
 }
 
 impl CapabilitySet {
-    /// The set of `credentials`. [`validate`](Self::validate) refuses two on one pattern.
+    /// The set of `credentials`. [`validate`](Self::validate) refuses one vault registered twice on
+    /// one pattern.
     pub fn new(credentials: Vec<CredentialCapability>) -> Self {
         Self { credentials }
     }
@@ -54,6 +141,20 @@ impl CapabilitySet {
             .any(|credential| credential.pattern().matches(destination))
     }
 
+    /// Whether some credential matches `destination` and each match names `host` exactly.
+    #[cfg(feature = "tls-intercept")]
+    pub(crate) fn every_match_names_host(
+        &self,
+        destination: &credentials::Destination<'_>,
+        host: &str,
+    ) -> bool {
+        let matching = self.matching(destination);
+        !matching.is_empty()
+            && matching
+                .iter()
+                .all(|credential| written_host(credential.pattern()) == host)
+    }
+
     /// The credentials whose pattern matches `destination`. Only these act, so an off-route
     /// credential never adds an edit that collides with the governing one's.
     fn matching(&self, destination: &credentials::Destination<'_>) -> Vec<&CredentialCapability> {
@@ -66,19 +167,80 @@ impl CapabilitySet {
     /// Apply the edits of every credential that matches `req` in place, or return why the request
     /// must not go out. Cedar already authorized the request at the effect seam, so a request no
     /// credential matches goes out unedited.
+    ///
+    /// Rotating credentials require the gateway's paired request and response legs and are refused
+    /// by this method before the request edits are applied.
     pub fn apply_to_request(
         &self,
         req: &mut InterceptedRequest,
     ) -> std::result::Result<(), String> {
-        let outcomes = self
+        self.apply_request_edits(req, RequestMode::Unpaired)
+            .map(|_| ())
+    }
+
+    /// Apply the request edits and retain the response checks from the matched capabilities.
+    #[cfg(feature = "tls-intercept")]
+    pub(crate) fn apply_exchange_request(
+        &self,
+        req: &mut InterceptedRequest,
+    ) -> std::result::Result<ExchangeResponse, String> {
+        self.apply_request_edits(req, RequestMode::Paired)
+    }
+
+    fn apply_request_edits(
+        &self,
+        req: &mut InterceptedRequest,
+        mode: RequestMode,
+    ) -> std::result::Result<ExchangeResponse, String> {
+        let mut response = ExchangeResponse::Unmatched;
+        let mut advisory: Vec<String> = Vec::new();
+        let mut evaluate = |credential: &CredentialCapability, req: &InterceptedRequest| {
+            let edits = credential.on_request(req, mode)?;
+            response.capture(edits.redactor);
+            advisory.extend(edits.advisory);
+            Ok(edits.mutations)
+        };
+        // A signer signs the headers that leave, so it runs after every other credential of the
+        // destination has attached, over the request those credentials produced.
+        let (signers, attachers): (Vec<_>, Vec<_>) = self
             .matching(&req.target.as_destination())
             .into_iter()
-            .map(|credential| credential.on_request(req))
-            .collect::<Vec<_>>();
-        for mutation in fold(outcomes)? {
+            .partition(|credential| credential.signs(req));
+        let mut outcomes: Vec<(&DestinationPattern, Outcome)> = attachers
+            .iter()
+            .map(|credential| (credential.pattern(), evaluate(credential, req)))
+            .collect();
+        if !signers.is_empty() {
+            // A signer signs the request as the attachers leave it. With no attacher, it signs
+            // the request itself, so a plain signed route copies no body.
+            let staged = if outcomes.is_empty() {
+                None
+            } else {
+                let attached = fold_by_pattern(
+                    outcomes
+                        .iter()
+                        .map(|(pattern, outcome)| (*pattern, outcome.clone())),
+                )?;
+                let mut staged = req.clone();
+                for mutation in attached {
+                    mutation.apply(&mut staged.headers, &mut staged.target);
+                }
+                Some(staged)
+            };
+            let signed = staged.as_ref().unwrap_or(req);
+            let signatures: Vec<_> = signers
+                .iter()
+                .map(|credential| (credential.pattern(), evaluate(credential, signed)))
+                .collect();
+            outcomes.extend(signatures);
+        }
+        for mutation in fold_by_pattern(outcomes)? {
             mutation.apply(&mut req.headers, &mut req.target);
         }
-        Ok(())
+        if !advisory.is_empty() {
+            req.advisory_note = Some(advisory.join("; "));
+        }
+        Ok(response)
     }
 
     /// Sign a re-routed request for its backend, AFTER the gateway has rewritten the `Host` to the
@@ -90,7 +252,8 @@ impl CapabilitySet {
     /// `req_headers` and `body` are the bytes that will leave (the `Host` already rewritten, the
     /// phantom already stripped, the forwarded body). Returns the mutations to apply to the request —
     /// the caller applies them, so this borrows nothing mutably and composes with a live borrow of
-    /// the body. An empty result means no backend signature applies.
+    /// the body. It also returns the scrubbers for the backend's response, which the caller adds to
+    /// the exchange's response checks. Empty results mean no backend signature applies.
     #[cfg(feature = "tls-intercept")]
     pub fn backend_signature_mutations<'a>(
         &self,
@@ -100,13 +263,14 @@ impl CapabilitySet {
         backend: &BackendDial,
         fwd_target: &str,
         body: &[u8],
-    ) -> std::result::Result<Vec<Mutation>, String> {
+    ) -> std::result::Result<(Vec<Mutation>, Vec<ResponseRedactor>), String> {
         let matching = self.matching(original);
         if matching.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         // Sign over the headers already present (backend `Host`, phantom stripped) plus forced
-        // `identity`, the forwarded target, and the forwarded body — exactly the bytes that leave.
+        // `identity`, the forwarded target, and the forwarded body — the bytes that leave, less the
+        // headers that botocore does not sign.
         let headers = credential::headers_for_signing(req_headers);
         let scheme = if backend.tls { "https" } else { "http" };
         let default_port = if backend.tls { 443 } else { 80 };
@@ -117,10 +281,11 @@ impl CapabilitySet {
         };
         let url = format!("{scheme}://{authority}{fwd_target}");
         let (fwd_path, fwd_query) = fwd_target.split_once('?').unwrap_or((fwd_target, ""));
+        let mut redactors = Vec::new();
         let outcomes: Vec<Outcome> = matching
             .iter()
             .map(|credential| {
-                credential.on_backend_request(credentials::Outbound {
+                let edits = credential.on_backend_request(credentials::Outbound {
                     destination: credentials::Destination {
                         host: &backend.host,
                         port: backend.port,
@@ -131,10 +296,12 @@ impl CapabilitySet {
                     query: fwd_query,
                     headers: &headers,
                     body,
-                })
+                })?;
+                redactors.extend(edits.redactor);
+                Ok(edits.mutations)
             })
             .collect();
-        fold(outcomes)
+        Ok((fold(outcomes)?, redactors))
     }
 
     /// Scrub `res`, the response to a request for `target`, in place, or return why it must not
@@ -144,10 +311,16 @@ impl CapabilitySet {
         res: &mut InterceptedResponse,
         target: &Target,
     ) -> std::result::Result<(), String> {
-        let outcomes = self
-            .matching(&target.as_destination())
+        let matching = self.matching(&target.as_destination());
+        let redactors: Vec<ResponseRedactor> = matching
+            .iter()
+            .filter_map(|credential| credential.response_redactor(target))
+            .collect();
+        let edits = header_edits(&redactors, &res.headers);
+        let outcomes = matching
             .into_iter()
-            .map(|credential| credential.on_response(res, target))
+            .map(|credential| credential.on_response(res, target).map(|()| Vec::new()))
+            .chain(std::iter::once(Ok(edits)))
             .collect::<Vec<_>>();
         // Response edits only touch headers, so a throwaway target absorbs path and query edits.
         let mut scratch = Target::new("", 0);
@@ -157,40 +330,18 @@ impl CapabilitySet {
         Ok(())
     }
 
-    /// Scrub response headers and retain the ordered body checks for a streamed response.
-    #[cfg(feature = "tls-intercept")]
-    pub(crate) fn response_controls(
-        &self,
-        headers: &mut HeaderMap,
-        target: &Target,
-    ) -> std::result::Result<ResponseControls, String> {
-        let mut controls = ResponseControls::default();
-        let mut outcomes = Vec::new();
-        for credential in self.matching(&target.as_destination()) {
-            let (edits, body) = credential.response_controls(headers, target);
-            outcomes.push(Ok(edits));
-            controls.redactors.extend(body.redactors);
-            controls.requires_empty_body |= body.requires_empty_body;
-        }
-        let mut scratch = Target::new("", 0);
-        for mutation in fold(outcomes)? {
-            mutation.apply(headers, &mut scratch);
-        }
-        Ok(controls)
-    }
-
     /// Config-load fail-closed gate: a hard [`Config`](ProxyError::Config) error, never a silent
     /// downgrade.
     pub fn validate(&self) -> Result<()> {
-        // One credential per pattern. `DestinationPattern` is `Eq` but not `Hash`, so a pairwise
-        // check rather than a set. O(n^2) over a handful of credential routes — trivially small.
+        // One vault per pattern once: a vault registered twice on one pattern attaches its secret
+        // twice. `DestinationPattern` is `Eq` but not `Hash`, so a pairwise check rather than a set.
+        // O(n^2) over a handful of credential routes — trivially small.
         for (i, a) in self.credentials.iter().enumerate() {
             for b in &self.credentials[i + 1..] {
-                if a.pattern() == b.pattern() {
+                if a.duplicates(b) {
                     return Err(ProxyError::Config(format!(
-                        "two credential controls share the same pattern ({:?}); a destination is one \
-                         credential authority, so merge them into a single control rather than \
-                         registering a duplicate",
+                        "one credential vault is registered twice on the pattern {:?}; register \
+                         each credential of a destination once",
                         a.pattern()
                     )));
                 }
@@ -198,6 +349,38 @@ impl CapabilitySet {
         }
         Ok(())
     }
+}
+
+/// Fold the outcomes of each capability, keyed by its pattern. Every attachment forces
+/// `accept-encoding: identity`, so the credentials of one pattern keep one copy of that edit; two
+/// patterns that both attach to one request still collide on it, because one request has one route.
+fn fold_by_pattern<'a>(
+    outcomes: impl IntoIterator<Item = (&'a DestinationPattern, Outcome)>,
+) -> std::result::Result<Vec<Mutation>, String> {
+    // The patterns whose `accept-encoding: identity` edit is already kept. A pattern counts only
+    // once an edit of it is kept, so a credential that attaches nothing never drops the next one's.
+    let mut forced: Vec<&DestinationPattern> = Vec::new();
+    let outcomes = outcomes
+        .into_iter()
+        .map(|(pattern, outcome)| {
+            outcome.map(|mutations| {
+                mutations
+                    .into_iter()
+                    .filter(|mutation| {
+                        if !credential::forces_identity(mutation) {
+                            return true;
+                        }
+                        if forced.contains(&pattern) {
+                            return false;
+                        }
+                        forced.push(pattern);
+                        true
+                    })
+                    .collect()
+            })
+        })
+        .collect();
+    fold(outcomes)
 }
 
 /// Fold every capability's outcome into the edits to apply. The first unavailable capability
@@ -252,7 +435,7 @@ fn first_collision(mutations: &[Mutation]) -> Option<MutationTarget> {
 mod tests {
     use std::sync::Arc;
 
-    use credentials::{Backend, DestinationPattern, InjectMode, RouteSpec, Vault, VaultConfig};
+    use credentials::{Backend, InjectMode, PhantomCheck, RouteSpec, Vault, VaultConfig};
     use zeroize::Zeroizing;
 
     use super::credential::tests::{env_locator, header_capability};
@@ -428,8 +611,45 @@ mod tests {
         assert_eq!(res.body, b"[REDACTED]");
     }
 
+    /// Two controls in one set that both attach to a request refuse it as a collision, so neither
+    /// edits the request and neither advisory note survives to overwrite the other. The controls set
+    /// different headers, so they collide only on the `accept-encoding` each attachment forces.
     #[test]
-    fn validate_refuses_two_credentials_on_one_pattern() {
+    fn two_attaching_controls_in_one_set_collide_and_record_no_note() {
+        let advisory = |host: &str, header: &str| {
+            let route = RouteSpec::opaque(
+                DestinationPattern::parse(host).unwrap(),
+                env_locator("secret"),
+                InjectMode::header("{}", Some(header.to_string())).unwrap(),
+            )
+            .phantom_check(credentials::PhantomCheck::Advisory);
+            let vault = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(route))
+                .unwrap()
+                .into_vault();
+            CredentialCapability::new(DestinationPattern::parse(host).unwrap(), Arc::new(vault))
+        };
+        let set = CapabilitySet::new(vec![
+            advisory("*.example.com", "X-First"),
+            advisory("api.example.com", "X-Second"),
+        ]);
+        set.validate().unwrap();
+        let mut req = request("api.example.com", HeaderMap::new());
+        let refusal = set.apply_to_request(&mut req).unwrap_err();
+        assert!(refusal.starts_with("mutation collision:"), "{refusal}");
+        assert!(req.headers.is_empty(), "a refused request carries no edit");
+        assert!(req.advisory_note.is_none());
+        #[cfg(feature = "tls-intercept")]
+        {
+            let refusal = set.apply_exchange_request(&mut req).err().unwrap();
+            assert!(refusal.starts_with("mutation collision:"), "{refusal}");
+            assert!(req.advisory_note.is_none());
+        }
+    }
+
+    /// Two credentials of one route are two vaults on one pattern, which loads; one vault registered
+    /// twice on one pattern would attach its secret twice, which does not.
+    #[test]
+    fn validate_refuses_one_vault_registered_twice_on_one_pattern() {
         let one = || header_capability("*.example.com", "secret").0;
         assert!(CapabilitySet::default().validate().is_ok());
         assert!(CapabilitySet::new(vec![one()]).validate().is_ok());
@@ -439,21 +659,170 @@ mod tests {
                 .is_ok()
         );
         assert!(
-            CapabilitySet::new(vec![one(), one()]).validate().is_err(),
-            "two credentials on the same pattern must be a config-load error"
+            CapabilitySet::new(vec![one(), one()]).validate().is_ok(),
+            "two credentials of one route, each with its own vault, load"
         );
+        let (capabilities, _) = shared_vault(&["api.github.com", "api.github.com"], "real");
+        assert!(
+            CapabilitySet::new(capabilities).validate().is_err(),
+            "one vault on one pattern twice must be a config-load error"
+        );
+    }
+
+    /// One credential of a route on one pattern: a header placement under `header`, checked as
+    /// `check` asks. Returns it with its phantom.
+    fn credential(
+        header: &str,
+        secret: &str,
+        check: credentials::PhantomCheck,
+    ) -> (CredentialCapability, String) {
+        let pattern = DestinationPattern::parse("api.datadoghq.com").unwrap();
+        let route = RouteSpec::opaque(
+            pattern.clone(),
+            env_locator(secret),
+            InjectMode::header("{}", Some(header.to_string())).unwrap(),
+        )
+        .phantom_check(check);
+        let opened =
+            Vault::open(VaultConfig::new(Backend::local(), "tenant").route(route)).unwrap();
+        let phantom = opened.phantoms()[0].token().to_string();
+        (
+            CredentialCapability::new(pattern, Arc::new(opened.into_vault())),
+            phantom,
+        )
+    }
+
+    /// **Two credentials in two headers on one destination are each swapped in**, and the request
+    /// carries one `accept-encoding` edit between them.
+    #[test]
+    fn two_credentials_on_one_destination_each_swap_their_own_header() {
+        let (api, api_phantom) = credential("DD-API-KEY", "api-real", PhantomCheck::Strict);
+        let (app, app_phantom) = credential("DD-APPLICATION-KEY", "app-real", PhantomCheck::Strict);
+        let set = CapabilitySet::new(vec![api, app]);
+        set.validate().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append("DD-API-KEY", api_phantom.as_str());
+        headers.append("DD-APPLICATION-KEY", app_phantom.as_str());
+        let mut req = request("api.datadoghq.com", headers);
+
+        set.apply_to_request(&mut req).unwrap();
+
+        assert_eq!(req.headers.get("dd-api-key"), Some("api-real"));
+        assert_eq!(req.headers.get("dd-application-key"), Some("app-real"));
+        assert_eq!(req.headers.get("accept-encoding"), Some("identity"));
+        let text = format!("{:?}", req.headers.iter().collect::<Vec<_>>());
+        assert!(!text.contains(&api_phantom) && !text.contains(&app_phantom));
+    }
+
+    /// A request missing a required credential's placeholder, or carrying a wrong one, is refused;
+    /// a request missing an optional credential's placeholder goes out with the other credential
+    /// only.
+    #[test]
+    fn a_missing_or_wrong_placeholder_refuses_unless_the_credential_is_optional() {
+        let foreign =
+            "strands_box_0000000000000000000000000000000000000000000000000000000000000000";
+        for (check, present, expected) in [
+            (PhantomCheck::Strict, None, Err("no phantom token")),
+            (PhantomCheck::Strict, Some(foreign), Err("does not match")),
+            (PhantomCheck::Optional, Some(foreign), Err("does not match")),
+            (PhantomCheck::Optional, None, Ok(None)),
+            (PhantomCheck::Optional, Some("own"), Ok(Some("app-real"))),
+        ] {
+            let (api, api_phantom) = credential("DD-API-KEY", "api-real", PhantomCheck::Strict);
+            let (app, app_phantom) = credential("DD-APPLICATION-KEY", "app-real", check);
+            let set = CapabilitySet::new(vec![api, app]);
+            let mut headers = HeaderMap::new();
+            headers.append("DD-API-KEY", api_phantom.as_str());
+            match present {
+                Some("own") => headers.append("DD-APPLICATION-KEY", app_phantom.as_str()),
+                Some(value) => headers.append("DD-APPLICATION-KEY", value),
+                None => {}
+            }
+            let mut req = request("api.datadoghq.com", headers);
+            let case = format!("{check:?} with {present:?}");
+
+            match (set.apply_to_request(&mut req), expected) {
+                (Err(refusal), Err(reason)) => {
+                    assert!(refusal.contains(reason), "{case}: {refusal}");
+                }
+                (Ok(()), Ok(app)) => {
+                    assert_eq!(req.headers.get("dd-api-key"), Some("api-real"), "{case}");
+                    assert_eq!(req.headers.get("dd-application-key"), app, "{case}");
+                }
+                (outcome, expected) => panic!("{case}: got {outcome:?}, expected {expected:?}"),
+            }
+        }
+    }
+
+    /// **An optional credential that attaches nothing leaves the next credential's identity edit**,
+    /// whatever order the route's credentials run in, so the response arrives uncompressed.
+    #[test]
+    fn an_optional_credential_that_attaches_nothing_keeps_the_next_identity_edit() {
+        for optional_first in [true, false] {
+            let (api, api_phantom) = credential("DD-API-KEY", "api-real", PhantomCheck::Strict);
+            let (app, _) = credential("DD-APPLICATION-KEY", "app-real", PhantomCheck::Optional);
+            let credentials = if optional_first {
+                vec![app, api]
+            } else {
+                vec![api, app]
+            };
+            let set = CapabilitySet::new(credentials);
+            let mut headers = HeaderMap::new();
+            headers.append("DD-API-KEY", api_phantom.as_str());
+            headers.append("accept-encoding", "gzip");
+            let mut req = request("api.datadoghq.com", headers);
+
+            set.apply_to_request(&mut req).unwrap();
+
+            assert_eq!(req.headers.get("dd-api-key"), Some("api-real"));
+            assert_eq!(
+                req.headers.get("accept-encoding"),
+                Some("identity"),
+                "optional first: {optional_first}"
+            );
+        }
+    }
+
+    /// **A request that an optional credential skips still asks for an uncompressed response**, so
+    /// a client that offers gzip gets its response rather than a refusal.
+    #[test]
+    fn a_request_an_optional_credential_skips_still_forces_identity() {
+        let (app, _) = credential("DD-APPLICATION-KEY", "app-real", PhantomCheck::Optional);
+        let set = CapabilitySet::new(vec![app]);
+        let mut headers = HeaderMap::new();
+        headers.append("accept-encoding", "gzip");
+        let mut req = request("api.datadoghq.com", headers);
+
+        set.apply_to_request(&mut req).unwrap();
+
+        assert_eq!(req.headers.get("dd-application-key"), None);
+        assert_eq!(req.headers.get("accept-encoding"), Some("identity"));
     }
 
     #[cfg(feature = "tls-intercept")]
     mod streaming {
         use super::*;
+        use crate::capability::credential::tests::advisory_header_capability;
+
+        // Build the response state without the request fold, which refuses two attachments as a
+        // collision (`two_attaching_controls_in_one_set_collide_and_record_no_note`). The gateway
+        // never reaches this state; these tests pin `controls` for more than one scrubber.
+        fn overlapping_response(set: &CapabilitySet, target: &Target) -> ExchangeResponse {
+            let req = request(&target.host, HeaderMap::new());
+            let mut response = ExchangeResponse::Unmatched;
+            for credential in set.matching(&target.as_destination()) {
+                let edits = credential.on_request(&req, RequestMode::Paired).unwrap();
+                response.capture(edits.redactor);
+            }
+            response
+        }
 
         #[test]
         fn redactors_preserve_the_whole_body_capability_order() {
             for reverse in [false, true] {
                 let mut credentials = vec![
-                    header_capability("*.example.com", "red").0,
-                    header_capability("api.example.com", "[REDACTED]-blue").0,
+                    advisory_header_capability("*.example.com", "red").0,
+                    advisory_header_capability("api.example.com", "[REDACTED]-blue").0,
                 ];
                 if reverse {
                     credentials.reverse();
@@ -465,8 +834,8 @@ mod tests {
                     InterceptedResponse::http(200, HeaderMap::new(), b"red-blue".to_vec());
                 set.apply_to_response(&mut baseline, &target).unwrap();
 
-                let controls = set
-                    .response_controls(&mut HeaderMap::new(), &target)
+                let controls = overlapping_response(&set, &target)
+                    .controls(200, &mut HeaderMap::new())
                     .unwrap();
                 let mut body = b"red-blue".to_vec();
                 for mut redactor in controls.redactors {
@@ -486,42 +855,88 @@ mod tests {
             }
         }
 
+        /// Two credentials whose secrets overlap in one echoed header mask it against its
+        /// original value, in either order, on both the streaming and the whole-response path.
         #[test]
-        fn header_collisions_use_original_values_and_apply_no_edits() {
+        fn overlapping_secrets_in_one_header_are_masked_as_one_stretch() {
+            for reverse in [false, true] {
+                let mut credentials = vec![
+                    advisory_header_capability("*.example.com", "abc123").0,
+                    advisory_header_capability("api.example.com", "123xyz").0,
+                ];
+                if reverse {
+                    credentials.reverse();
+                }
+                let set = CapabilitySet::new(credentials);
+                let target = Target::new("api.example.com", 443);
+                let mut headers = HeaderMap::new();
+                headers.append("X-Echo", "echo abc123xyz end");
+                headers.append("X-Other", "red-blue");
+                let mut baseline = InterceptedResponse::http(200, headers.clone(), Vec::new());
+                set.apply_to_response(&mut baseline, &target).unwrap();
+                overlapping_response(&set, &target)
+                    .controls(200, &mut headers)
+                    .unwrap();
+                assert_eq!(headers.get("x-echo"), Some("echo [REDACTED] end"));
+                assert_eq!(headers.get("x-other"), Some("red-blue"));
+                assert_eq!(headers, baseline.headers);
+            }
+        }
+
+        /// Two values of one header that each hold a secret would need two edits of one name, so
+        /// both paths refuse the response and leave the headers as they were.
+        #[test]
+        fn a_repeated_header_holding_a_secret_twice_is_refused_on_both_paths() {
             let set = CapabilitySet::new(vec![
-                header_capability("*.example.com", "red").0,
-                header_capability("api.example.com", "red-blue").0,
+                advisory_header_capability("api.example.com", "abc123").0,
             ]);
             let target = Target::new("api.example.com", 443);
             let mut headers = HeaderMap::new();
-            headers.append("X-Echo", "red-blue");
+            headers.append("X-Echo", "first abc123");
+            headers.append("X-Echo", "second abc123");
             let original = headers.clone();
             let mut baseline = InterceptedResponse::http(200, original.clone(), Vec::new());
             let expected = set.apply_to_response(&mut baseline, &target).unwrap_err();
-            let actual = set.response_controls(&mut headers, &target).unwrap_err();
+            let actual = overlapping_response(&set, &target)
+                .controls(200, &mut headers)
+                .unwrap_err();
             assert_eq!(actual, expected);
-            assert!(actual.starts_with("mutation collision:"));
+            assert!(actual.starts_with("mutation collision:"), "{actual}");
             assert_eq!(headers, original);
+            assert_eq!(baseline.headers, original);
         }
 
         #[test]
         fn only_matching_capabilities_produce_response_controls() {
-            let (credentials, _) =
+            let (credentials, phantoms) =
                 shared_vault(&["api.github.com", "api.stripe.com"], "real-secret");
             let target = Target::new("api.github.com", 443);
             let mut headers = HeaderMap::new();
             headers.append("X-Echo", "real-secret");
             headers.append("Content-Encoding", "gzip");
 
-            let (edits, off_route) = credentials[1].response_controls(&headers, &target);
-            assert!(edits.is_empty());
+            let set = CapabilitySet::new(credentials);
+            let mut outside = request("unmatched.example.com", HeaderMap::new());
+            let mut original = headers.clone();
+            let off_route = set
+                .apply_exchange_request(&mut outside)
+                .unwrap()
+                .controls(200, &mut original)
+                .unwrap();
+            assert_eq!(original, headers);
             assert!(off_route.redactors.is_empty());
             assert!(!off_route.requires_empty_body);
 
-            let set = CapabilitySet::new(credentials);
+            let mut outbound = HeaderMap::new();
+            outbound.append("Authorization", format!("Bearer {}", phantoms[0]));
+            let mut req = request(&target.host, outbound);
             let mut baseline = InterceptedResponse::http(200, headers.clone(), Vec::new());
             set.apply_to_response(&mut baseline, &target).unwrap();
-            let controls = set.response_controls(&mut headers, &target).unwrap();
+            let controls = set
+                .apply_exchange_request(&mut req)
+                .unwrap()
+                .controls(200, &mut headers)
+                .unwrap();
             assert_eq!(controls.redactors.len(), 1);
             assert!(controls.requires_empty_body);
             assert_eq!(headers, baseline.headers);
@@ -547,7 +962,11 @@ mod tests {
                     set.apply_to_response(&mut baseline, &target).is_err(),
                     must_be_empty
                 );
-                let controls = set.response_controls(&mut headers, &target).unwrap();
+                let controls = set
+                    .apply_exchange_request(&mut request(&target.host, HeaderMap::new()))
+                    .unwrap()
+                    .controls(200, &mut headers)
+                    .unwrap();
                 assert!(controls.redactors.is_empty());
                 assert_eq!(controls.requires_empty_body, must_be_empty);
             }
@@ -555,14 +974,22 @@ mod tests {
 
         #[test]
         fn encoding_is_checked_before_its_header_value_is_redacted() {
-            let set = CapabilitySet::new(vec![header_capability("api.example.com", "gzip").0]);
-            let mut headers = HeaderMap::new();
-            headers.append("Content-Encoding", "gzip");
-            let controls = set
-                .response_controls(&mut headers, &Target::new("api.example.com", 443))
-                .unwrap();
-            assert_eq!(headers.get("content-encoding"), Some("[REDACTED]"));
-            assert!(controls.requires_empty_body);
+            for (secret, requires_empty_body) in [("gzip", true), ("identity", false)] {
+                let (capability, phantom) = header_capability("api.example.com", secret);
+                let set = CapabilitySet::new(vec![capability]);
+                let mut outbound = HeaderMap::new();
+                outbound.append("Authorization", format!("Bearer {phantom}"));
+                let mut req = request("api.example.com", outbound);
+                let mut headers = HeaderMap::new();
+                headers.append("Content-Encoding", secret);
+                let controls = set
+                    .apply_exchange_request(&mut req)
+                    .unwrap()
+                    .controls(200, &mut headers)
+                    .unwrap();
+                assert_eq!(headers.get("content-encoding"), Some("[REDACTED]"));
+                assert_eq!(controls.requires_empty_body, requires_empty_body);
+            }
         }
     }
 }

@@ -648,6 +648,7 @@ mod tests {
 
     fn record(path: &Path) -> Record {
         Record {
+            enforcement: Default::default(),
             version: crate::record::config::RECORD_VERSION,
             experimental_features: Default::default(),
             file_attributes: false,
@@ -663,6 +664,7 @@ mod tests {
                 "reader".to_string(),
                 ProcessSpec {
                     file_watching: false,
+                    mach: Default::default(),
                     native_filesystem_policy: None,
                     command: vec![path.display().to_string()],
                     workspace: None,
@@ -695,6 +697,7 @@ mod tests {
                 operator_home: home,
                 policy: None,
                 authority_directories: Vec::new(),
+                upstream_trust: Vec::new(),
                 program_search_directories: Vec::new(),
                 source_paths: &[],
             },
@@ -1645,6 +1648,7 @@ mod tests {
     fn tool(command: &Path, program: Option<&str>) -> ProcessSpec {
         ProcessSpec {
             file_watching: false,
+            mach: Default::default(),
             native_filesystem_policy: None,
             command: vec![command.display().to_string()],
             workspace: None,
@@ -1967,6 +1971,7 @@ mod left_out_tests {
     fn spec(command: &[&str], path: Option<&Path>) -> ProcessSpec {
         ProcessSpec {
             file_watching: false,
+            mach: Default::default(),
             native_filesystem_policy: None,
             command: command.iter().map(|part| (*part).to_string()).collect(),
             workspace: None,
@@ -1982,6 +1987,7 @@ mod left_out_tests {
 
     fn with_tools(tools: Vec<(&str, ProcessSpec)>) -> Record {
         Record {
+            enforcement: Default::default(),
             version: crate::record::config::RECORD_VERSION,
             experimental_features: Default::default(),
             file_attributes: false,

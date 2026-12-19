@@ -166,13 +166,19 @@ fn a_shared_proc_workload_runs_on_a_masked_host() {
     );
 }
 
-/// **The test process is the daemon's stand-in**: same uid, dumpable, outside the workload's user
-/// namespace. The workload sees it in the shared `/proc` and reaches none of it.
+/// **A child of the test process is the daemon's stand-in**: same uid, dumpable, outside the
+/// workload's user namespace. The workload sees it in the shared `/proc` and reaches none of it.
+/// Not the test process itself: as a container's entrypoint it is PID 1, and `kill` looks a PID up
+/// in the workload's own namespace, where PID 1 is the workload's reaper.
 #[test]
 fn a_shared_proc_workload_cannot_reach_an_outside_same_uid_process() {
     needs_a_masked_host!();
     let work_dir = tempfile::tempdir().expect("work directory");
-    let outside = std::process::id().to_string();
+    let mut stand_in = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn the stand-in");
+    let outside = stand_in.id().to_string();
     let out = run_contained(
         work_dir.path(),
         &format!(
@@ -180,6 +186,8 @@ fn a_shared_proc_workload_cannot_reach_an_outside_same_uid_process() {
             probe_script(&outside)
         ),
     );
+    let _ = stand_in.kill();
+    let _ = stand_in.wait();
     let text = stdout(&out);
     assert!(
         text.contains("SEEN"),

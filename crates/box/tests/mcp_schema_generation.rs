@@ -486,6 +486,64 @@ fn generate_schema_uses_the_selected_config_outside_the_operator_home() {
 }
 
 #[test]
+fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
+    let home = tempfile::tempdir().expect("an operator home");
+    let root = tempfile::tempdir().expect("a configuration tree");
+    let bin = root.path().join("bin");
+    std::fs::create_dir(&bin).expect("create the server directory");
+    let config = root.path().join("box.toml");
+    std::fs::write(
+        &config,
+        "name = \"repro\"\nbox_dir = \"/nonexistent/schema-generation\"\n[mcp.repro]\ntype = \"stdio\"\ncommand = [\"repro-mcp\"]\n",
+    )
+    .expect("write the config");
+    let tools = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+            "tools": [
+                {"name": "get_zone", "inputSchema": {"type": "object",
+                    "properties": {"zone_id": {"type": "string"}}}},
+                {"name": "create_account", "inputSchema": {"type": "object",
+                    "properties": {"account": {"$ref": "#/$defs/create-account"}},
+                    "$defs": {"create-account": {"type": "object"}}}}
+            ]
+        }
+    });
+    install_server_response(&bin, "repro-mcp", &tools);
+
+    let output = Command::new(box_binary())
+        .args([
+            "policy",
+            "generate-schema",
+            "--config",
+            "box.toml",
+            "--output-dir",
+            "schemas",
+        ])
+        .env("HOME", home.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .current_dir(root.path())
+        .output()
+        .expect("run the schema command");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        stderr.trim(),
+        "strands-box: warning[B0403]: MCP server \"repro\" tool \"create_account\" is left out, \
+         and its calls are refused: unexpected token `-`"
+    );
+    let actions = std::fs::read_to_string(root.path().join("schemas/actions.cedarschema"))
+        .expect("read actions");
+    assert!(
+        actions.contains(r#"action "get_zone" appliesTo"#),
+        "{actions}"
+    );
+    assert!(!actions.contains(r#"action "create_account""#), "{actions}");
+}
+
+#[test]
 fn generate_schema_uses_an_absolute_command_instead_of_a_path_decoy() {
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("workspace");
@@ -856,11 +914,57 @@ fn generate_schema_composes_lowered_remote_mcp_tools() {
     );
 }
 
-/// **`policy generate-schema` reads a remote MCP server's secret through its declared source**:
-/// the program runs once, each discovery request carries the secret, and no artifact holds it.
-#[cfg(target_os = "macos")]
+/// **`policy generate-schema` reads a remote MCP server's secret through its declared source**,
+/// with no `[experimental-features]` table and with `secret-sources = true`: the program runs
+/// once, each discovery request carries the secret, and no artifact holds it.
 #[test]
 fn generate_schema_reads_a_remote_mcp_secret_through_its_declared_source() {
+    for switch in ["", "[experimental-features]\nsecret-sources = true\n"] {
+        generate_schema_reads_through_a_declared_source(switch);
+    }
+}
+
+/// **`policy generate-schema` refuses `secret-sources = false` beside a table**, as `run` does,
+/// and starts no program.
+#[test]
+fn generate_schema_refuses_the_former_switch_at_false_beside_a_table() {
+    let home = tempfile::tempdir().expect("an operator home");
+    let home_path = home.path().canonicalize().expect("the home resolves");
+    let runs = home_path.join("runs");
+    std::fs::write(
+        home_path.join("box.toml"),
+        format!(
+            "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
+             [experimental-features]\nsecret-sources = false\n\
+             [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
+             command = [\"/usr/bin/touch\", {:?}, \"{{ref}}\"]\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"mcp.example.test\"]\n\
+             secret.ref = \"vault://team/remote\"\nsecret.env = \"REMOTE_TOKEN\"\n",
+            runs.display().to_string()
+        ),
+    )
+    .expect("write box.toml");
+    let output = Command::new(box_binary())
+        .args(["policy", "generate-schema", "--config", "box.toml"])
+        .arg("--output-dir")
+        .arg(home_path.join("schemas"))
+        .env("HOME", &home_path)
+        .current_dir(&home_path)
+        .output()
+        .expect("run the schema command");
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "strands-box: error[B0104]: invalid `[secret-source.vault]` table: `secret-sources = \
+         false` in `[experimental-features]` does not stop a secret source: remove this table to \
+         stop the source, or remove the key\n"
+    );
+    assert!(!runs.exists(), "no program starts");
+}
+
+/// One run of `policy generate-schema` over a remote MCP server whose secret a declared source
+/// reads, in a configuration that holds the `[experimental-features]` text `switch`.
+fn generate_schema_reads_through_a_declared_source(switch: &str) {
     use std::os::unix::fs::PermissionsExt as _;
 
     let home = tempfile::tempdir().expect("an operator home");
@@ -889,7 +993,7 @@ fn generate_schema_reads_a_remote_mcp_secret_through_its_declared_source() {
         workspace.join("box.toml"),
         format!(
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
-             [experimental-features]\nsecret-sources = true\n\
+             {switch}\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [{:?}, \"read\", \"{{ref}}\"]\n\
              [mcp.remote]\ntype = \"http\"\ndestinations = [\"{destination}\"]\n\
@@ -910,12 +1014,12 @@ fn generate_schema_reads_a_remote_mcp_secret_through_its_declared_source() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "schema generation failed: {stderr}"
+        "schema generation failed with {switch:?}: {stderr}"
     );
     assert_eq!(
         stderr,
         format!(
-            "strands-box: [secret-source.vault]: reads each vault:// secret with {}, which runs \
+            "strands-box: note[B0203]: [secret-source.vault]: reads each vault:// secret with {}, which runs \
              outside every sandbox\n",
             program.display()
         )
@@ -946,7 +1050,6 @@ fn generate_schema_reads_a_remote_mcp_secret_through_its_declared_source() {
 
 /// **`policy generate-schema` checks no program when no server names a declared scheme**: a
 /// declaration whose program is absent does not stop it, and it prints no line.
-#[cfg(target_os = "macos")]
 #[test]
 fn generate_schema_checks_no_program_when_no_server_names_a_declared_scheme() {
     let home = tempfile::tempdir().expect("an operator home");
@@ -958,7 +1061,6 @@ fn generate_schema_checks_no_program_when_no_server_names_a_declared_scheme() {
         home_path.join("box.toml"),
         format!(
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
-             [experimental-features]\nsecret-sources = true\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [\"/nonexistent/vault\", \"read\", \"{{ref}}\"]\n\
              [mcp.remote]\ntype = \"http\"\ndestinations = [\"{destination}\"]\n"
@@ -981,7 +1083,6 @@ fn generate_schema_checks_no_program_when_no_server_names_a_declared_scheme() {
 
 /// **`policy generate-schema` starts no source program that a write grant covers**: the refusal
 /// names the grant and the program, and the program does not run.
-#[cfg(target_os = "macos")]
 #[test]
 fn generate_schema_refuses_a_write_grant_over_a_source_program() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1006,7 +1107,6 @@ fn generate_schema_refuses_a_write_grant_over_a_source_program() {
         home_path.join("box.toml"),
         format!(
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
-             [experimental-features]\nsecret-sources = true\n\
              [agent]\ncommand = [\"/bin/bash\"]\n\
              [agent.filesystem]\nread = [{tools:?}]\nwrite = [{tools:?}]\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
@@ -1031,7 +1131,7 @@ fn generate_schema_refuses_a_write_grant_over_a_source_program() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "strands-box: error: `[agent]` filesystem entry {:?} is refused: this write grant \
+            "strands-box: error[B0102]: `[agent]` filesystem entry {:?} is refused: this write grant \
              can change [secret-source.vault] command {} or its path. Keep the program of each \
              secret source outside every process's write grants\n",
             tools.display().to_string(),
@@ -1043,7 +1143,6 @@ fn generate_schema_refuses_a_write_grant_over_a_source_program() {
 
 /// **`policy generate-schema` starts no source program in a configuration that lets a workload
 /// go around the source**: a grant that reaches a path of the source.
-#[cfg(target_os = "macos")]
 #[test]
 fn generate_schema_refuses_a_table_that_exposes_a_secret_source() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1069,7 +1168,6 @@ fn generate_schema_refuses_a_table_that_exposes_a_secret_source() {
         home_path.join("box.toml"),
         format!(
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
-             [experimental-features]\nsecret-sources = true\n\
              [agent]\ncommand = [\"/bin/bash\"]\n\
              [agent.filesystem]\nread = [{store_text:?}]\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
@@ -1094,7 +1192,7 @@ fn generate_schema_refuses_a_table_that_exposes_a_secret_source() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "strands-box: error: `[agent]` filesystem entry {store_text:?} is refused: this \
+            "strands-box: error[B0102]: `[agent]` filesystem entry {store_text:?} is refused: this \
              grant reaches {store_text}, which the secret source `vault` keeps from each \
              workload (its `reads` entry {store_text:?}). Keep each grant outside the paths \
              that a secret source names in `reads` and `deny`\n"
@@ -1103,9 +1201,77 @@ fn generate_schema_refuses_a_table_that_exposes_a_secret_source() {
     assert!(!runs.exists(), "the program must not start");
 }
 
+/// **On Linux, `policy generate-schema` skips an entry whose path is absent and names it**, in
+/// a configuration with no process table, and it reads the secret.
+#[cfg(target_os = "linux")]
+#[test]
+fn generate_schema_skips_and_names_an_entry_whose_path_is_absent() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir().expect("an operator home");
+    let home_path = home.path().canonicalize().expect("the home resolves");
+    let directory = home_path.join("schemas");
+    let program = home_path.join("vault-stand-in");
+    let runs = home_path.join("runs");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\necho run >> '{}'\nprintf 'secret\\n'\n",
+            runs.display()
+        ),
+    )
+    .expect("write the stand-in program");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+        .expect("make the stand-in program executable");
+    let tools = json!([{"name": "inspect", "inputSchema": {"type": "object"}}]);
+    let (destination, _requests) = remote_mcp_server(tools);
+    std::fs::write(
+        home_path.join("box.toml"),
+        format!(
+            "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
+             [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
+             command = [{:?}, \"read\", \"{{ref}}\"]\nreads = [\"~/store\"]\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"{destination}\"]\n\
+             secret.ref = \"vault://team/remote\"\nsecret.env = \"REMOTE_TOKEN\"\n",
+            program.display().to_string()
+        ),
+    )
+    .expect("write box.toml");
+    let generate = || {
+        Command::new(box_binary())
+            .args(["policy", "generate-schema", "--config", "box.toml"])
+            .arg("--output-dir")
+            .arg(&directory)
+            .env("HOME", &home_path)
+            .current_dir(&home_path)
+            .output()
+            .expect("run the schema command")
+    };
+
+    let line = format!(
+        "strands-box: note[B0203]: [secret-source.vault]: reads each vault:// secret with {}, which runs \
+         outside every sandbox\n",
+        program.display()
+    );
+    let output = generate();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "{line}strands-box: note[B0203]: [secret-source.vault]: `reads` entry \"~/store\" names {}, which \
+             does not exist when the box starts, so no sandbox denies it in this run\n",
+            home_path.join("store").display()
+        )
+    );
+    assert_eq!(
+        std::fs::read_to_string(&runs).expect("the program ran"),
+        "run\n"
+    );
+    assert!(directory.join("actions.cedarschema").exists());
+}
+
 /// **`policy generate-schema` refuses a placement that discovery cannot use before it starts
 /// the program** of the secret source that holds that secret.
-#[cfg(target_os = "macos")]
 #[test]
 fn generate_schema_refuses_a_placement_before_it_starts_the_program() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1128,7 +1294,6 @@ fn generate_schema_refuses_a_placement_before_it_starts_the_program() {
         home_path.join("box.toml"),
         format!(
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
-             [experimental-features]\nsecret-sources = true\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [{:?}, \"read\", \"{{ref}}\"]\n\
              [mcp.remote]\ntype = \"http\"\ndestinations = [\"127.0.0.1:9\"]\n\
@@ -1151,9 +1316,9 @@ fn generate_schema_refuses_a_placement_before_it_starts_the_program() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "strands-box: [secret-source.vault]: reads each vault:// secret with {}, which runs \
+            "strands-box: note[B0203]: [secret-source.vault]: reads each vault:// secret with {}, which runs \
              outside every sandbox\n\
-             strands-box: error: MCP server \"remote\" uses credential placement \
+             strands-box: error[B0109]: MCP server \"remote\" uses credential placement \
              \"query_param\", which schema discovery does not support\n",
             program.display()
         )
@@ -1163,7 +1328,6 @@ fn generate_schema_refuses_a_placement_before_it_starts_the_program() {
 
 /// **A secret source that fails stops `policy generate-schema` before a stdio server starts**,
 /// and the refusal names the server.
-#[cfg(target_os = "macos")]
 #[test]
 fn generate_schema_stops_when_a_declared_source_returns_no_secret() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1193,7 +1357,6 @@ fn generate_schema_stops_when_a_declared_source_returns_no_secret() {
         home_path.join("box.toml"),
         format!(
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
-             [experimental-features]\nsecret-sources = true\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [{:?}, \"read\", \"{{ref}}\"]\n\
              [mcp.local]\ntype = \"stdio\"\ncommand = [{:?}]\n\
@@ -1218,9 +1381,9 @@ fn generate_schema_stops_when_a_declared_source_returns_no_secret() {
     assert_eq!(
         stderr,
         format!(
-            "strands-box: [secret-source.vault]: reads each vault:// secret with {program}, \
+            "strands-box: note[B0203]: [secret-source.vault]: reads each vault:// secret with {program}, \
              which runs outside every sandbox\n\
-             strands-box: error: cannot resolve the credential for MCP server \"remote\": \
+             strands-box: error[B0109]: cannot resolve the credential for MCP server \"remote\": \
              credential error: the secret source \"vault\" (\"{program}\") for \
              vault://[REDACTED] exited unsuccessfully (exit status: 3): no item of that name\n",
             program = program.display()

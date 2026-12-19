@@ -24,10 +24,8 @@ struct CoordinatorState {
     verdict_ran: bool,
 }
 
-/// Runs the single cross-door `finish_mcp_discovery` verdict once every configured door has drained
-/// its discovery. It replaces the shared atomic that let the egress door reach into the stdio
-/// registry's completion check, and closes the re-trigger gap: each door reports with an explicit
-/// call, so the door that finishes last runs the verdict itself.
+/// Runs the single cross-door `finish_mcp_discovery` verdict in whichever configured door reports
+/// last that it has drained its discovery.
 pub(crate) struct DiscoveryCoordinator {
     state: Mutex<CoordinatorState>,
     policy: Arc<PolicyEngine>,
@@ -86,8 +84,9 @@ impl DiscoveryCoordinator {
                 // A rule still pending degrades the servers it waits for, and the box runs on
                 // (docs/design/decisions.md#a-server-whose-discovery-a-policy-denies-degrades-alone).
                 Ok(degraded) if !degraded.is_empty() => {
-                    eprintln!(
-                        "strands-box: warning: a per-tool rule never loaded for {degraded:?}; the \
+                    ::diagnostics::diag!(
+                        B0402,
+                        "a per-tool rule never loaded for {degraded:?}; the \
                          calls it decides are refused — check its tool and argument names against \
                          what the server declares, permit the server's tools/list, or remove the \
                          rule"

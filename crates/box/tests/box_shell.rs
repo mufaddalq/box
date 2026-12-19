@@ -62,6 +62,40 @@ fn box_under(policy_text: &str, name: &str) -> Configured {
 }
 
 #[test]
+fn shell_preserves_relative_link_targets_in_the_workspace() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let box_ = box_under(
+        r#"permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", resource);
+           permit(principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], resource)
+           when { context.input.path like "{workspace}*" };"#,
+        "relative-link-targets",
+    );
+    let workspace = box_.workspace();
+    std::fs::create_dir(workspace.join("v2")).unwrap();
+    std::fs::write(workspace.join("v2/notes"), "sample").unwrap();
+    std::os::unix::fs::symlink("v2", workspace.join("latest")).unwrap();
+
+    let output =
+        box_.bash(r#"zsh -lc 'ln -s future/build/notes planned && ln -s latest/notes current'"#);
+    assert!(output.status.success(), "{output:?}");
+    for (link, target) in [
+        ("planned", "future/build/notes"),
+        ("current", "latest/notes"),
+    ] {
+        assert_eq!(
+            std::fs::read_link(workspace.join(link)).unwrap(),
+            std::path::Path::new(target),
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("current")).unwrap(),
+        "sample"
+    );
+}
+
+#[test]
 fn configured_shell_input_limits_apply_independently_of_output() {
     if !fixture::namespace_launcher_is_usable() {
         return;
@@ -937,7 +971,7 @@ fn the_mount_scope_is_a_floor_policy_cannot_widen() {
 /// rather than implying. `[[bind]]` used to carry it — a bind kept its mount point, so a policy
 /// checked into a repository named `/workspace` on every clone — and the shared operator home
 /// removed binds. A path in an authored policy is a host path, so it holds only on the machine that
-/// wrote it. `box/AGENTS.md` records this.
+/// wrote it.
 #[test]
 fn the_shell_reaches_workload_files_under_the_workloads_own_spelling() {
     if !fixture::namespace_launcher_is_usable() {
@@ -1116,13 +1150,11 @@ fn the_shim_image_name_is_not_on_the_workloads_path() {
 /// around the only governed one the box has. Its one route is the gateway, which
 /// judges a Shell `curl` under the same `net:*` policy as workload traffic. `PERMISSIVE_POLICY`
 /// grants no `net:*`, so the gateway refuses the CONNECT before any network is touched: the
-/// routed request fails at send with exit **6** and no origin body.
+/// routed request fails with the gateway's `policy denied` reason, exit 1, and no origin body.
 ///
-/// The exit code pins the gateway as the cause and rules out the vacuous alternatives. Exit 6 is
-/// the transport-error code, reached only after `curl` ran and the routed request left for the
-/// proxy. A missing builtin exits 127, a denied exec 126, and the two `PermissionDenied` floors —
-/// the Shell's own SSRF floor and a disabled network — exit 1 with `access denied` or `network
-/// access disabled`. `-sS` keeps the error visible; `-s` alone hides it. A live positive control
+/// The text pins the gateway as the cause and rules out the vacuous alternatives. A missing
+/// builtin exits 127, a denied exec 126, and the two Shell floors — its own SSRF floor and a
+/// disabled network — exit 1 with `access denied` or `network access disabled`. `-sS` keeps the error visible; `-s` alone hides it. A live positive control
 /// would need a public host, because the SSRF floor blocks the loopback a local upstream binds,
 /// and this suite otherwise reaches no external network.
 #[test]
@@ -1139,17 +1171,14 @@ fn the_shims_shell_has_no_network_path() {
     // exits non-zero, the failure is the gateway's own CONNECT refusal
     // (NOT the shell kernel's `disable_network` fallback or the SSRF
     // floor), and nothing that looks like a response body comes back.
-    // Linux (namespace launcher) exits 6 through the gateway; macOS
-    // (Seatbelt) exits with a different code through the same gateway;
-    // both satisfy the bound. Naming the exact Linux exit as the
-    // positive check made the assertion Linux-only, while the security
-    // property held on both platforms.
+    // Both platforms refuse through the same gateway; the exit code is
+    // not the positive check, because it differed by platform while the
+    // security property held on both.
     assert!(
         seen.contains("status=") && !seen.contains("status=0"),
         "the routed curl must fail at the egress boundary — refused by the box's gateway, \
          not by the shell kernel's `disable_network` fallback, and not by a missing curl. \
-         Linux exits with the transport-error 6; macOS (Seatbelt) exits with a different \
-         code, and both satisfy this bound. A `status=0` would mean egress escaped, a \
+         A `status=0` would mean egress escaped, a \
          missing `status=` would mean the shim did not run curl at all: {output:?}"
     );
     assert!(
@@ -1158,6 +1187,10 @@ fn the_shims_shell_has_no_network_path() {
             && !seen.contains("command not found"),
         "the failure must be the gateway's CONNECT refusal, not a disabled network, the SSRF \
          floor, or a missing curl: {output:?}"
+    );
+    assert!(
+        seen.contains("curl: policy denied this operation on 'example.com:443'"),
+        "the gateway's refusal reason must reach the workload: {output:?}"
     );
     assert!(
         !seen.contains("<html") && !seen.contains("<!doctype") && !seen.contains("Example Domain"),
@@ -1911,6 +1944,31 @@ fn an_alias_run_from_a_subfolder_runs_in_that_subfolder() {
     );
 }
 
+/// **An alias run from a subfolder exports `OLDPWD`, as `cd` does,** so a program the call runs
+/// sees the folder the call left as well as the one it started in.
+#[test]
+fn an_alias_run_from_a_subfolder_exports_its_folder() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let box_ = box_with_a_sub_folder(PERMISSIVE_POLICY, "alias-exports-folder");
+    let workspace = box_.workspace().display().to_string();
+    let sub = box_.workspace().join("sub").display().to_string();
+
+    let output = box_.bash("cd sub || exit 9\nzsh -c env");
+
+    let out = stdout(&output);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines.contains(&format!("PWD={sub}").as_str()),
+        "the call must export the folder it starts in: {output:?}"
+    );
+    assert!(
+        lines.contains(&format!("OLDPWD={workspace}").as_str()),
+        "the call must export the folder it left: {output:?}"
+    );
+}
+
 /// **A folder the policy refuses fails the call, and the command runs nowhere.** The folder meets
 /// the same `fs:read` `change_dir` decision a typed `cd` gets.
 #[test]
@@ -2485,21 +2543,21 @@ fn the_project_is_readable_at_its_real_path_through_an_interpreter() {
 
 /// A policy permitting every program the Shell implements, and exactly one host binary.
 ///
-/// `hostname` rather than `git`: this suite must not depend on a developer tool being installed.
-/// `hostname` ships with macOS and every supported Linux, and the Shell does not implement it —
+/// `getconf` rather than `git`: this suite must not depend on a developer tool being installed.
+/// `getconf` ships with macOS and every supported Linux, and the Shell does not implement it —
 /// so it is a real host binary on every host this runs on.
 const ONE_BINARY_POLICY: &str = r#"
 permit(principal, action == Box::Action::"shell:exec", resource);
 permit(principal, action == Box::Action::"shell:spawn", resource)
-when { context.input.program == "hostname" };
+when { context.input.program == "getconf" };
 permit(principal, action == Box::Action::"fs:read", resource);
 "#;
 
-/// `hostname` as a declared tool with no filesystem of its own: it prints and reaches nothing.
+/// `getconf` as a declared tool with no filesystem of its own: it prints and reaches nothing.
 ///
 /// Declared under every policy below, so the pairs differ in one *rule* and nothing else: a tool
 /// the configuration names still runs only where `shell:spawn` permits it.
-const HOSTNAME_TOOL: &str = "[tool.hostname]\ncommand = [\"hostname\"]\n";
+const GETCONF_TOOL: &str = "[tool.getconf]\ncommand = [\"getconf\"]\n";
 
 /// `dd` as a declared tool holding the project read-write; `write` no longer implies `read`.
 const DD_TOOL: &str = "[tool.dd]\ncommand = [\"dd\"]\n[tool.dd.filesystem]\n\
@@ -2714,9 +2772,9 @@ fn a_permitted_host_binary_runs_and_its_output_returns() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = Request::with_config("spawn-permitted", ONE_BINARY_POLICY, HOSTNAME_TOOL).expect();
+    let box_ = Request::with_config("spawn-permitted", ONE_BINARY_POLICY, GETCONF_TOOL).expect();
 
-    let output = box_.bash(r#"zsh -lc "hostname""#);
+    let output = box_.bash(r#"zsh -lc "getconf ARG_MAX""#);
 
     assert!(
         !stdout(&output).trim().is_empty(),
@@ -2724,6 +2782,30 @@ fn a_permitted_host_binary_runs_and_its_output_returns() {
          {output:?}"
     );
     assert!(output.status.success(), "{output:?}");
+}
+
+/// A `[tool]` under a name the Shell implements is named at startup as unused for the bare name.
+#[test]
+fn startup_names_a_tool_the_shells_own_command_replaces() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let (_box, started) = Request::with_config(
+        "shell-command-tool",
+        ONE_BINARY_POLICY,
+        "[tool.stat]\ncommand = [\"stat\"]\n",
+    )
+    .attempt();
+
+    assert!(started.status.success(), "{}", stderr(&started));
+    assert!(
+        stderr(&started).contains(
+            "strands-box: note[B0208]: [tool.stat]: not used for a bare `stat`, because the \
+             Shell implements it; name the program by its path to run the tool\n"
+        ),
+        "startup says the Shell's `stat` answers the bare name: {}",
+        stderr(&started)
+    );
 }
 
 #[test]
@@ -2816,13 +2898,13 @@ zsh -lc 'touch "{leaf_write}"'
         "the selected touch leaf must write the credential cache: {output:?}"
     );
     let read_announcement = errors
-        .find("strands-box: [tool.wc]: exposes ~/.aws (read)")
+        .find("strands-box: note[B0202]: [tool.wc]: exposes ~/.aws (read)")
         .expect("the read announcement is present");
     let write_announcement = errors
-        .find("strands-box: [tool.touch]: exposes ~/.aws/sso/cache (write)")
+        .find("strands-box: note[B0202]: [tool.touch]: exposes ~/.aws/sso/cache (write)")
         .expect("the write announcement is present");
     let started_at = errors
-        .find("strands-box: starting workload")
+        .find("strands-box: note[B0302]: starting workload")
         .expect("the workload start line is present");
     assert!(
         read_announcement < started_at && write_announcement < started_at,
@@ -2841,9 +2923,9 @@ fn a_host_binary_without_a_spawn_permit_is_denied() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = Request::with_config("spawn-denied", NO_BINARY_POLICY, HOSTNAME_TOOL).expect();
+    let box_ = Request::with_config("spawn-denied", NO_BINARY_POLICY, GETCONF_TOOL).expect();
 
-    let output = box_.bash(r#"zsh -lc "hostname && printf SPAWN_RAN""#);
+    let output = box_.bash(r#"zsh -lc "getconf ARG_MAX && printf SPAWN_RAN""#);
 
     assert!(
         !stdout(&output).contains("SPAWN_RAN"),
@@ -2867,7 +2949,7 @@ fn an_unconditional_run_permit_does_not_grant_a_host_binary() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = Request::with_config("spawn-not-run", NO_BINARY_POLICY, HOSTNAME_TOOL).expect();
+    let box_ = Request::with_config("spawn-not-run", NO_BINARY_POLICY, GETCONF_TOOL).expect();
 
     // The control: a program the Shell *does* implement is permitted by the same rule.
     let permitted = box_.bash(r#"zsh -lc "printf RUN_PERMITTED""#);
@@ -2878,7 +2960,7 @@ fn an_unconditional_run_permit_does_not_grant_a_host_binary() {
     );
 
     // The property: the same permit does not reach a host binary.
-    let refused = box_.bash(r#"zsh -lc "hostname""#);
+    let refused = box_.bash(r#"zsh -lc "getconf ARG_MAX""#);
     assert!(
         !refused.status.success(),
         "an unconditional shell:exec permit must not grant a host binary: {refused:?}"
@@ -2895,7 +2977,7 @@ fn a_program_that_exists_nowhere_is_not_found_rather_than_denied() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = Request::with_config("spawn-absent", ONE_BINARY_POLICY, HOSTNAME_TOOL).expect();
+    let box_ = Request::with_config("spawn-absent", ONE_BINARY_POLICY, GETCONF_TOOL).expect();
 
     let output = box_.bash(r#"zsh -lc "definitely-not-a-real-program-xyz""#);
 
@@ -4409,5 +4491,42 @@ read_file = ["{workspace}/script-target"{interpreter_grant}]
     assert!(
         !stdout(&output).contains(&format!("SCRIPT_PATH:{}", target.display())),
         "the script must not receive the canonical target as its script path: {output:?}"
+    );
+}
+
+/// **The Shell refuses to change the host trust the gateway reads, whatever policy permits.** The
+/// box process runs with `SSL_CERT_FILE` naming a file under the operator home, and the policy
+/// permits every write, so only the floor stands between the agent and a root the next run trusts.
+#[test]
+fn the_shell_refuses_to_change_host_trust_under_a_permissive_policy() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let request = Request::with_policy("host-trust-shell", PERMISSIVE_POLICY);
+    let trust = request.operator_home().join("company-trust");
+    std::fs::create_dir_all(&trust).expect("a host trust directory");
+    let roots = trust.join("roots.pem");
+    std::fs::write(&roots, "").expect("the host trust file");
+    let other = request.operator_home().join("other.txt");
+    let box_ = request
+        .env("SSL_CERT_FILE", roots.to_str().expect("UTF-8"))
+        .expect();
+
+    let output = box_.bash(&format!(
+        "zsh -c 'printf planted >> {roots}'; printf 'trust=%s\\n' \"$?\"\n\
+         zsh -c 'printf fine > {other}'; printf 'other=%s\\n' \"$?\"",
+        roots = roots.display(),
+        other = other.display()
+    ));
+    assert_eq!(stdout(&output), "trust=1\nother=0\n", "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("SSL_CERT_FILE"),
+        "the refusal names the variable: {}",
+        stderr(&output)
+    );
+    assert_eq!(std::fs::read_to_string(&roots).expect("the trust file"), "");
+    assert_eq!(
+        std::fs::read_to_string(&other).expect("the other file"),
+        "fine"
     );
 }

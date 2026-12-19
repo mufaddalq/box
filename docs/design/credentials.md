@@ -33,22 +33,22 @@ scheme determines how Box reads and uses the secret.
 | The secret comes from | The variable `NAME` in the environment of `box run` | The AWS profile `PROFILE`, resolved through the SDK (static keys, `credential_process`, assume-role, or web identity) | The AWS SDK default credential provider chain (the host's ambient identity) |
 | Box reads it | Once, at startup | On each request | On each request |
 | A process in the box gets | A placeholder in `NAME` | Placeholder `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` | The same placeholder AWS keys |
-| The gateway | Swaps the placeholder for the secret | Signs the request with SigV4 | Signs with SigV4, and warns that it used the ambient identity |
+| The gateway | Swaps the placeholder for the secret | Signs the request with SigV4 | Signs with SigV4, with a [warning](../user/egress.md#credential-sources) that it uses the ambient identity |
 | Where the secret goes | A header, HTTP basic auth, or a query parameter | The SigV4 headers | The SigV4 headers |
-| The response | Every copy of the secret is redacted | Not scanned | Not scanned |
+| The response | Every copy of the secret in an HTTP reply, and in a WebSocket's `101`, is redacted | Every copy of the credentials the request was signed with is redacted, in more forms in an error | The same |
 | The usual failure | A request without the placeholder gets a 403 | The host names no AWS service and region | The chain resolves no credentials |
 
 An HTTP MCP server, `[mcp.<name>] type = "http"`, takes the same `secret` keys. Its credential uses
 the same route, and everything on this page applies to it as described in [the `[mcp.<name>]`
 table](../user/mcp.md).
 
-Box accepts the `env://` and `aws://` schemes, and a scheme that a `[secret-source.<scheme>]` table
-declares. A route that names any other scheme is refused when the configuration loads. See [a
+Box accepts the `env://`, `aws://`, and `credsd://` schemes, and a scheme that a
+`[secret-source.<scheme>]` table declares. A route that names any other scheme is refused when the configuration loads. See [a
 credential the box can't deliver is refused at
 load](./decisions.md#an-undeliverable-credential-is-refused-at-load).
 
 A `[secret-source.<scheme>]` table names a host program that reads a secret, such as the 1Password
-CLI. The table is experimental, and it loads on macOS only. Box checks the table and stores it in
+CLI. Box checks the table and stores it in
 the record when the configuration loads. A route in that scheme then works as an `env://NAME` route
 does, with two differences: the program supplies the secret, and `secret.env` names the variable
 that holds the placeholder.
@@ -82,7 +82,7 @@ that same early step, Box refuses a grant of the agent, a tool, or a local MCP s
 one of those paths, a path inside it, or a folder that holds it, and a write grant over the
 folder that holds a symbolic link on the way to one. A credential store that a grant can
 otherwise name exactly, such as `~/.aws`, has no exception here. Each sandbox also denies
-those paths, so they stay closed when they appear after the box starts. Box gives the
+those paths. On macOS they stay closed when they appear after the box starts. On Linux a sandbox covers a path with an empty mount, and a mount needs a path that exists, so no sandbox denies an entry whose path is absent when the box starts, and Box names it on stderr. It refuses an entry whose path is not a folder or a regular file. Box gives the
 operator's value of a `pass-secret-env` variable to the program alone. It doesn't look for that
 value in a table's `env` or `command`. A workload gets no variable from the operator's shell
 but `HOME` and `PATH`, so it holds the value only when the operator writes it in a table.
@@ -137,6 +137,50 @@ The vault rejects empty secrets, whitespace-only secrets, and secrets containing
 when it reads them. Every source must pass this check. See [an unusable secret value is
 unrepresentable](./decisions.md#an-unusable-secret-value-is-unrepresentable).
 
+## `credsd://`: credentials from the daemon
+
+A `credsd://NAME` route reads one credential from the credsd daemon, by its name in `creds list`,
+over the daemon's Unix socket. `secret.type` says what kind of credential it is, and
+[a credsd route declares its credential type](./decisions.md#a-credsd-route-declares-its-credential-type)
+states why the configuration names it rather than Box asking the daemon.
+
+| | `secret.type = "aws"`, or none | `secret.type = "token"` |
+|---|---|---|
+| Box reads it | On each request, as `aws://` | When the vault opens, and again near the expiry the daemon names |
+| A process in the box gets | Placeholder AWS keys | A placeholder in `secret.env`, or nothing with `secret.inject = "always"` |
+| The gateway | Signs the request with SigV4 | Attaches the token at the route's placement |
+| Takes `placement`, `header`, `prefix`, `param`, `inject`, `phantom_prefix`, `secret.env` | No | Yes, as `env://` |
+
+A token route reads the token before the workload starts. If the daemon names an expiry, the first
+request near or past it reads the token again, and the workload keeps the same placeholder; a token
+with no expiry is held for the run, as a declared secret source holds its secret
+([a credsd token is read at startup and again near its expiry](./decisions.md#a-credsd-token-is-read-at-startup-and-near-its-expiry)).
+A refresh before expiry runs in the background while requests keep the old token; after expiry,
+concurrent requests wait for one shared refresh. A failed refresh keeps serving the old token until
+it expires, and only then refuses the request. Box waits longer after each failed refresh, from 1
+to 10 seconds, so a failing daemon is not called on every request. Each response is
+scrubbed with the token its request carried, even after another request has refreshed it. Two
+routes can read one token under two placeholder variables, with one read for each variable. A
+`token_type` other than `Bearer` is refused, because Box cannot make a DPoP proof.
+
+Neither `secret.env` nor a `[secret-source.<scheme>]` table needs a switch in
+`[experimental-features]`: [the `secret-sources` key selects
+nothing](./decisions.md#a-secret-source-loads-without-an-experimental-switch). A record that holds
+either one stores its own record version, so an older build refuses it.
+
+Before either read, the credential preflight lists the caller's credentials once and checks that
+each named one exists with the kind its routes name. A telemetry target always signs, so it needs a
+`session_credentials` credential. A route with no `secret.type` warns with `B0214`.
+
+Two limits stay, each with a follow-up. `policy generate-schema` cannot read a credsd secret,
+because its backend has no credsd source, so it refuses that server by name. A token route with no
+placeholder logs an advisory line on each request, as an `env://` route with `inject = "always"`
+does.
+
+A credsd plugin, a `[secret-source]` table that runs `creds get`, could later replace the built-in
+token reader. Today a plugin reads text once, can't say which kind of credential it returned, and
+runs with a stripped environment that must be told where the socket is.
+
 ## At startup
 
 Box prepares every route before the workload starts. A problem stops `box run` with an error that
@@ -149,10 +193,11 @@ names the route.
    its name must not be one Box sets itself, such as `HTTPS_PROXY`.
 3. Box runs the program of each declared secret source, once for each secret, and holds what it
    returns.
-4. Box opens one vault for each placeholder variable and one for each signed route. An `env://`
-   vault reads the variable. A vault for a declared scheme takes the secret that step 3 holds.
-   Each creates one placeholder, shared by every destination that names the variable. A signed
-   vault reads nothing yet.
+4. Box opens one vault for each credential and one for each signed route. Routes whose variables
+   overlap share one vault, so a `secret.env` list and every route that names one of its variables
+   hold one placeholder. An `env://` vault reads the variable that its reference names. A vault for
+   a declared scheme takes the secret that step 3 holds. Each creates one placeholder, placed under
+   every variable of its credential. A signed vault reads nothing yet.
 5. The agent, each tool, each stdio MCP server, and the hosted Shell get every placeholder in their
    environments.
 
@@ -190,18 +235,29 @@ flowchart TD
 ```
 
 1. The gateway adds a secret only to a request inside a `CONNECT` tunnel. It refuses a plain
-   `http://` request to a bound destination before it adds anything. See [credentials require
-   TLS](./decisions.md#a-secret-rides-only-tls).
+   `http://` request to a bound destination before it adds anything, except for a route that
+   names `host.box.internal` exactly. See [credentials
+   require TLS](./decisions.md#a-secret-rides-only-tls).
 2. The gateway gives the request to each route whose destination matches it. A request that matches
-   no route goes on with nothing added.
+   no route goes on with nothing added. A route with [several credentials](#several-credentials-on-one-route)
+   runs each of them.
 3. An `env://` route replaces the placeholder. A signed route signs the request. Either way, the
    gateway also sets `Accept-Encoding: identity`, so the response arrives uncompressed.
 4. Policy decides `http:request` using the request as the process sent it, without the secret. The
    request goes out only if policy permits it.
 5. The gateway refuses a compressed response to a credentialed request, because it can't scan one.
    For an `env://` route, it replaces each copy of the real secret in the headers and the body with
-   `[REDACTED]`. It scans body chunks before delivery, retaining a trailing window bounded by the
-   credential length across chunks.
+   `[REDACTED]`. With `basic_auth`, the secret reaches the server in more than one form, so the
+   gateway replaces [each form the user page lists](../user/egress.md#placement). A credsd token
+   route is scanned the same way.
+   For a signed route, it replaces the session token, the access key ID, and the secret access key
+   the request was signed with, which it keeps with the request until the response completes. In a
+   response with status 400 or above it also replaces their percent-encoded forms and S3's
+   space-separated hex bytes, because S3 echoes the canonical request, token included, in a
+   `SignatureDoesNotMatch` error. A success response is scanned for the text forms only, so that a
+   streamed reply waits for a tail of about 1 KB rather than about 10 KB.
+   It scans body chunks before delivery, retaining a trailing window bounded by the credential
+   length across chunks.
 
 A refusal is an HTTP 403 with the header `x-strands-box-egress: refused`, and a body that says why.
 See [the error table](../user/egress.md#errors-and-exit-codes).
@@ -240,7 +296,14 @@ always](./decisions.md#a-route-may-set-the-phantom-check-to-advisory).
 | `inject` | No placeholder, or a different value | What it proves |
 |---|---|---|
 | `phantom`, the default | 403, before policy decides the request | The request carries the value Box gave the box |
-| `always` | The gateway adds the secret anyway, and warns on stderr for each request | Nothing about the sender |
+| `always` | The gateway adds the secret anyway, and warns on stderr for each request | Only that the sender presented this run's token |
+
+`required = false` sits between them. A request with nothing where the placeholder goes, such as no
+header of that name, goes on without this credential. A request with any other value there is still
+refused, including one that does not fit the credential's format, such as `token <placeholder>` for
+`Bearer {}`. A query key counts even with no value, and under every spelling the gateway strips,
+such as `api%5Fkey`, since an upstream may read either as the credential's. It suits a credential that only some calls need, beside one that every call needs. The credentials crate calls
+it `PhantomCheck::Optional`; `phantom` is `Strict` and `always` is `Advisory`.
 
 Some clients wait for an authentication challenge. They send their first request with no credential,
 wait for a `401` challenge, and only then send the credential. `git` over HTTPS works this way.
@@ -266,11 +329,51 @@ sequenceDiagram
 - Send the placeholder up front. Configure the client to send its credential on the first request.
   For `git`, that is `http.extraHeader`. The route keeps the `phantom` check.
 - Set `inject = "always"`. The client works unchanged. The gateway then adds the secret to every
-  request to those destinations, from any process, with or without the placeholder.
+  request to those destinations, from any process that presents this run's token (see
+  [how traffic reaches the gateway](./egress.md#how-traffic-reaches-the-gateway)), with or without
+  the placeholder.
 
 An `always` route is no weaker inside the box than a `phantom` route, because every process holds
 every placeholder anyway. `always` no longer proves that the request came through the box's own
 binding. It records this only as a warning on stderr and an allow record.
+
+## Several credentials on one route
+
+Some APIs take two credentials on one request, such as an API key and an application key. A
+`credential` table gives one route several credentials, each under an id of its own. `secret` is the
+short form of one. Each credential opens its own vault on the route's destinations, so the gateway
+runs one credential capability per credential on one destination pattern. Policy still decides the
+request; the credentials only edit it.
+
+```mermaid
+flowchart LR
+    req["Request that policy<br/>may permit"] --> a["Attach each header<br/>or query credential"]
+    a --> s{"A signing<br/>credential?"}
+    s -->|"yes"| sign["Sign last, over the<br/>attached headers"]
+    s -->|"no"| out["Request with<br/>every credential"]
+    sign --> out
+```
+
+The gateway applies every attaching credential to a staged copy of the request, then gives the
+signing credential that copy, so the signature covers the headers the others attached. The load
+refuses what the gateway could not apply in one order:
+
+- Two credentials that attach at one header or query parameter, because one would overwrite the
+  other.
+- Two signing credentials, and an attaching credential at `Authorization` or an `x-amz-` header
+  beside a signing one, because the signature writes those headers.
+- Two credentials that hold their placeholders in one variable.
+- A `credential` table beside a backend, whose destination secret is phantom-only.
+
+The gateway's own check refuses one vault registered twice on one pattern, and edits from two
+overlapping patterns still collide and refuse the request. The forced
+`Accept-Encoding: identity` is written once per pattern, so two credentials of one route do not
+collide on it. Their response scrubs write one edit per header value, masked against its original
+text, so they do not collide there either.
+
+A record that holds a `credential` table, a `secret.env` list, or `required` stores its own record
+version, so an older build refuses it. A record without them keeps the version and content it had,
+so an older build runs a box that this build configured.
 
 ## Signed routes: `aws://`
 
@@ -289,7 +392,9 @@ reads that profile's static keys, `credential_process`, assume-role, or web iden
 ambient `AWS_*` keys or instance metadata, and a missing profile is refused rather than falling
 through to the ambient identity. The worker owns a current-thread runtime and a refresh
 cache keyed by profile: it serves a cached credential while valid, resolves again near expiry, and
-on a failed refresh serves a still-valid cached one rather than dropping it. Each resolve is bounded
+on a failed refresh serves a still-valid cached one rather than dropping it. When the host was
+restored from a snapshot or cloned since a resolve, the cache drops that credential and resolves
+again, because the old one belongs to the identity of the machine that took the snapshot. Each resolve is bounded
 by a timeout, so a stuck `credential_process` helper cannot wedge the worker. The identity each form
 signs with, the SSO exclusion, and the writable-`~/.aws` cost are stated in
 [the decision](./decisions.md#a-bare-aws-resolves-the-default-credential-chain); the operator view is
@@ -341,9 +446,11 @@ instead. With `always`, a plain `git ls-remote` works.
 | Box guarantees | Box doesn't cover |
 |---|---|
 | No process in a box can read a real `env://` or `aws://` secret | A secret an operator writes into an `env` table |
+| A signed route signs for an API Gateway or EC2 host only when it names that host | Which other AWS host under a wildcard signed route receives the signing headers |
 | A secret goes only to its route's destinations | A credential file a filesystem grant exposes, such as `~/.aws/credentials`. See [containment](./containment.md) |
-| A secret goes only over TLS | Keeping one route from one process in the box. Every process gets every route. |
-| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded |
+| A secret goes only over TLS, except to `host.box.internal` | Keeping one route from one process in the box. Every process gets every route. |
+| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101`. In a response body, when two forms of a `basic_auth` credential or the secrets of two credentials of one route overlap, part of one can pass. In a body, a password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. A header value has neither gap: the gateway finds every secret of the route in the original value and writes one marker over each stretch they cover. |
+| A copy of the credentials a signed request carried is redacted from its response | A success response that echoes them percent-encoded or as hex bytes, and any other encoding of them |
 | A request goes out only if policy permits it | What a permitted request does with the credential at the server |
 
 ## Failures

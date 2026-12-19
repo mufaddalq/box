@@ -14,13 +14,8 @@ pub(super) struct Args {
     pub(super) config_fd: Option<i32>,
     /// Expected SHA-256 digest of the serialized config bytes.
     pub(super) config_sha256: [u8; 32],
-    /// Serialized target environment, kept inert until containment succeeds.
-    pub(super) target_env_json: String,
-    /// Optional inherited descriptor holding the serialized target environment. When present it
-    /// replaces `target_env_json`, which is then `{}`. A caller whose process list other
-    /// processes can read uses it, because argv is readable in `/proc/<pid>/cmdline` for as long
-    /// as the process lives.
-    pub(super) target_env_fd: Option<i32>,
+    /// Where the serialized target environment comes from; inert until containment succeeds.
+    pub(super) target_environment: TargetEnvironmentSource,
     /// Optional inherited descriptor for compact pre-exec failure reporting.
     pub(super) setup_status_fd: Option<i32>,
     /// Optional inherited socket for returning the workload's egress listener.
@@ -30,6 +25,15 @@ pub(super) struct Args {
     pub(super) command: Vec<String>,
     /// What the program reads as `argv[0]`, when it differs from `command[0]`.
     pub(super) argv0: Option<String>,
+}
+
+/// Where the launcher reads the serialized target environment.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TargetEnvironmentSource {
+    /// The JSON text itself, as one argument, which the process list shows.
+    Argument(String),
+    /// An inherited descriptor that holds the JSON text up to its end.
+    Descriptor(i32),
 }
 
 /// Why parsing did not yield [`Args`].
@@ -169,17 +173,17 @@ impl Args {
             config.ok_or_else(|| ParseError::Invalid("--config is required".to_string()))?;
         let config_sha256 = config_sha256
             .ok_or_else(|| ParseError::Invalid("--config-sha256 is required".to_string()))?;
-        let target_env_json = match (target_env_json, target_env_fd) {
+        let target_environment = match (target_env_json, target_env_fd) {
+            (Some(json), None) => TargetEnvironmentSource::Argument(json),
+            (None, Some(descriptor)) => TargetEnvironmentSource::Descriptor(descriptor),
             (Some(_), Some(_)) => {
                 return Err(ParseError::Invalid(
                     "--target-env-json and --target-env-fd cannot both be given".to_string(),
                 ));
             }
-            (Some(json), None) => json,
-            (None, Some(_)) => "{}".to_string(),
             (None, None) => {
                 return Err(ParseError::Invalid(
-                    "--target-env-json is required (or --target-env-fd)".to_string(),
+                    "--target-env-fd or --target-env-json is required".to_string(),
                 ));
             }
         };
@@ -188,8 +192,7 @@ impl Args {
             config,
             config_fd,
             config_sha256,
-            target_env_json,
-            target_env_fd,
+            target_environment,
             setup_status_fd,
             relay_control_fd,
             command,
@@ -276,7 +279,10 @@ mod tests {
                 0x89, 0xab, 0xcd, 0xef,
             ]
         );
-        assert_eq!(a.target_env_json, r#"{"A":"b"}"#);
+        assert_eq!(
+            a.target_environment,
+            TargetEnvironmentSource::Argument(r#"{"A":"b"}"#.to_string())
+        );
         assert_eq!(a.setup_status_fd, None);
         assert_eq!(a.command, vec!["python3".to_string(), "h.py".to_string()]);
         assert_eq!(a.argv0, None);
@@ -577,21 +583,15 @@ mod tests {
             "--setup-status-fd",
             "--launch-gate-fd",
             "--relay-control-fd",
+            "--target-env-fd",
         ] {
             for value in ["-1", "0", "1", "2", "2147483648", "not-a-number"] {
-                let error = parse(&[
-                    "--config",
-                    "c.json",
-                    "--config-sha256",
-                    DIGEST,
-                    "--target-env-json",
-                    "{}",
-                    flag,
-                    value,
-                    "--",
-                    "program",
-                ])
-                .unwrap_err();
+                let mut argv = vec!["--config", "c.json", "--config-sha256", DIGEST];
+                if flag != "--target-env-fd" {
+                    argv.extend(["--target-env-json", "{}"]);
+                }
+                argv.extend([flag, value, "--", "program"]);
+                let error = parse(&argv).unwrap_err();
                 let expected = if flag == "--launch-gate-fd" {
                     if ["-1", "0", "1", "2"].contains(&value) {
                         "launch gate must not use standard streams".to_owned()
@@ -612,63 +612,56 @@ mod tests {
         }
     }
 
-    /// **The environment can arrive by descriptor instead of on argv**, so it never shows in
-    /// `/proc/<pid>/cmdline`.
+    /// **The descriptor form carries no environment text**: the parsed value is the number alone.
     #[test]
-    fn parses_a_target_environment_descriptor() {
+    fn the_target_environment_descriptor_parses_in_the_place_of_the_argument() {
         let a = parse(&[
             "--config",
             "c.json",
             "--config-sha256",
             DIGEST,
             "--target-env-fd",
-            "9",
+            "7",
             "--",
-            "true",
+            "node",
         ])
         .expect("valid");
-        assert_eq!(a.target_env_fd, Some(9));
-        assert_eq!(a.target_env_json, "{}");
+        assert_eq!(a.target_environment, TargetEnvironmentSource::Descriptor(7));
     }
 
+    /// **Exactly one source of the target environment**: both forms together, the descriptor form
+    /// twice, and neither form are each refused by name.
     #[test]
-    fn a_target_environment_descriptor_must_not_be_a_standard_stream() {
-        for value in ["-1", "0", "1", "2", "x"] {
-            assert!(
-                parse(&[
-                    "--config",
-                    "c.json",
-                    "--config-sha256",
-                    DIGEST,
-                    "--target-env-fd",
-                    value,
-                    "--",
-                    "true",
-                ])
-                .is_err(),
-                "{value} must be refused"
+    fn the_target_environment_has_exactly_one_source() {
+        let invocation = |environment: &[&str]| {
+            let mut argv = vec!["--config", "c.json", "--config-sha256", DIGEST];
+            argv.extend_from_slice(environment);
+            argv.extend_from_slice(&["--", "node"]);
+            parse(&argv)
+        };
+        for both in [
+            ["--target-env-json", "{}", "--target-env-fd", "7"],
+            ["--target-env-fd", "7", "--target-env-json", "{}"],
+        ] {
+            assert_eq!(
+                invocation(&both),
+                Err(ParseError::Invalid(
+                    "--target-env-json and --target-env-fd cannot both be given".to_string()
+                ))
             );
         }
-    }
-
-    /// One source for the environment: a caller that names both has a bug, and guessing which one
-    /// it meant would hide it.
-    #[test]
-    fn the_inline_and_descriptor_environments_are_exclusive() {
-        let error = parse(&[
-            "--config",
-            "c.json",
-            "--config-sha256",
-            DIGEST,
-            "--target-env-json",
-            "{}",
-            "--target-env-fd",
-            "9",
-            "--",
-            "true",
-        ])
-        .unwrap_err();
-        assert!(matches!(error, ParseError::Invalid(message) if message.contains("cannot both")));
+        assert_eq!(
+            invocation(&["--target-env-fd", "7", "--target-env-fd", "8"]),
+            Err(ParseError::Invalid(
+                "--target-env-fd specified more than once".to_string()
+            ))
+        );
+        assert_eq!(
+            invocation(&[]),
+            Err(ParseError::Invalid(
+                "--target-env-fd or --target-env-json is required".to_string()
+            ))
+        );
     }
 
     #[test]

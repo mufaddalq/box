@@ -7,7 +7,7 @@ Each profile lists what the cloud environment must provide and what to check aft
 
 The service profiles below describe ARM64 deployments. Select an ARM64 runtime, container, or MicroVM
 and check that `uname -m` reports `aarch64`.
-[Install Box](./getting-started.md#step-1-download-box), keeping the main executable and both helpers from the same build together.
+[Download Box Core](./getting-started.md#step-1-download-box), keeping the main executable and both helpers from the same build together.
 Check the [Linux requirements](./linux-requirements.md) for required libraries, permissions to create the sandbox, and architecture selection.
 
 Use the [configuration reference](./config.md) to configure Box.
@@ -99,6 +99,8 @@ Record their revisions and dependency versions in the deployment's test evidence
 A completed run can fail these checks. Normal completion does not establish cancellation or timeout behavior.
 Deleting task directories does not prove that task processes stopped.
 Repeat the checks when Box, the service runtime, the image, or the workload changes.
+
+Contributors can [run the AWS deployment integration tests](../../examples/cloud-deployments/integration/README.md) to check policy enforcement and cleanup on three targets.
 
 ## Terms
 

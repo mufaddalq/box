@@ -7,7 +7,7 @@ this route unless the operator enables the network exception described below.
 
 | The gateway | What it does |
 |---|---|
-| Requests policy decisions | `net:connect` for each destination before DNS and again for each address it connects to; `http:request` for each request; `mcp:call` for MCP requests whose host matches a configured HTTP MCP server, except the protocol methods that pass without an MCP decision. |
+| Requests policy decisions | `net:connect` for each destination before DNS and again for each address it connects to; `http:request` for each request, or `websocket:connect` for a WebSocket handshake; `mcp:call` for MCP requests whose host matches a configured HTTP MCP server, except the protocol methods that pass without an MCP decision. |
 | Adds | The secret an `[egress.<name>]` route binds to the destination. |
 | Removes | A copy of that secret from the response, before the process sees it. |
 
@@ -20,12 +20,44 @@ server:
 
 | Variable | Value |
 |---|---|
-| `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy` | `http://127.0.0.1:<gateway port>` |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy` | `http://box:<token>@127.0.0.1:<gateway port>` |
 | `NO_PROXY`, `no_proxy` | `127.0.0.1,localhost` |
 | `NODE_USE_ENV_PROXY` | `1` |
 
 `NODE_USE_ENV_PROXY` makes Node read the proxy variables. An operator can't set or override any of
 these names. `box.toml` rejects them in an `env` table.
+
+The gateway listens on a loopback port, and any process on the surrounding OS can connect to that
+port. So each `box run` draws a token of 64 hexadecimal characters from the operating system's
+random source. It puts the token in the proxy URL as the password. The common clients that read
+the proxy variables send the user and the password as `Proxy-Authorization: Basic`, and the gateway
+serves only a caller that presents them. It answers any other caller with `407` and
+`Proxy-Authenticate: Basic realm="strands-box"`. It decides this on the request line and that
+header alone, before any policy decision. It opens no connection and reads no request body. A
+caller that presents other credentials leaves one denial in the decision log, for the destination
+it named. A caller that presents none leaves no record: `git` and .NET's `HttpClient` send the
+credentials only after that challenge, so a record there would show a denial for a command that
+succeeds. A process outside the box that tries the port with no credentials is refused the same
+way, and also leaves no record. Chromium can't answer the challenge from the proxy variables,
+because it ignores the user and the password in them. See [clients that ignore the proxy
+credentials](../user/egress.md#clients-that-ignore-the-proxy-credentials) for what such a client
+needs.
+
+The token separates the processes of the box from a process outside it that finds the port. It
+doesn't separate the gateway-routed processes inside the box, which all hold it
+([the box is the credential boundary](./decisions.md#the-box-is-the-credential-boundary)). A process
+that can read the environment of a process of the box, or the arguments of the box's launcher, can
+read the token. On Linux, the launcher keeps those arguments for the whole run, and by default
+every local user can read them. So on Linux the token doesn't separate the box from another local
+user. It does separate the box from a process that reaches the port and can't read those arguments,
+such as a process in another container that shares the network namespace where the gateway listens.
+On macOS, the launcher holds those arguments at each start of a process of the box, until it starts
+the program. Another local user who lists the processes in that time can read the token. So on
+macOS too, the token doesn't separate the box from a local user who watches the process list.
+A server that gets the proxy URL as an argument holds the token in its arguments for as long as it
+runs, and another local user can read the arguments of a process.
+The check refuses a caller and permits nothing: policy still decides each request of a caller that
+passes.
 
 Each `box run` creates a new certificate authority in memory and writes only its certificate to
 `<box_dir>/trust/cert.pem`. Six variables point each common runtime at that file: `SSL_CERT_FILE`,
@@ -99,7 +131,10 @@ flowchart TD
    there, so the gateway never looks up a refused host.
 2. The gateway resolves the host once and pins the addresses it gets. It connects only to those
    addresses, so a DNS answer that changes later can't redirect the connection. An empty answer or a
-   resolver error fails the request.
+   resolver error fails the request with a 502. Policy permitted the host, so the failure is the
+   outcome of that permit: the history gets a `net:connect` response with no address and
+   `output.connected` false, and the decision record stays the permit, as for an address that
+   refuses the dial.
 3. Before it dials each pinned address, in order, the gateway decides `net:connect` again, with the
    address. A deny stops the request. The first permitted address that answers is the one the
    gateway uses, and it decides no later address.
@@ -143,7 +178,8 @@ Once a pinned address answers, the gateway acknowledges the `CONNECT` and comple
 handshake with a certificate for that host, signed by the box's certificate authority. Every
 `CONNECT` is intercepted, and the request inside must name the same host as the `CONNECT`.
 
-Policy decides `http:request` for every request. It sees the host, the port, the method, the path,
+Policy decides `http:request` for every request except a WebSocket handshake, which
+[WebSocket](#websocket) describes. It sees the host, the port, the method, the path,
 the body size, and whether the request came inside a `CONNECT`. The gateway puts the path in one
 canonical form first. It decodes percent-escapes only for unreserved characters, leaving `%2F`
 encoded. It removes `.` and `..` segments and omits the query from the policy path.
@@ -155,12 +191,48 @@ own query. Credential edits can add or remove query parameters. Removing the las
 an originally nonempty query still removes the delimiter.
 
 After `http:request` permits the request, the gateway opens TLS to the server. It verifies the
-server's certificate against a compiled-in set of public root certificates, then forwards the
-request. Each connection carries one request.
+server's certificate against a compiled-in set of public root certificates and the roots the host
+trusts, then forwards the request. Each connection carries one request.
+
+The host's roots are read once, when the gateway starts, by `rustls-native-certs`. On macOS that is
+the keychain's trusted roots, including an administrator's TLS-inspection root. On Linux it is the
+system bundle that `openssl-probe` finds. When `box run` has `SSL_CERT_FILE` or `SSL_CERT_DIR` set,
+only the paths they name are read, on either platform. A certificate that does not parse as a root
+is skipped. Startup prints how many roots were added. The roots are not the per-run CA the workload
+trusts, and they grant no reach: policy still decides every destination. A writable grant in any
+table that reaches a path `SSL_CERT_FILE` or `SSL_CERT_DIR` names, or an entry of a named directory
+or a link's target, stops the box at startup
+([why](./decisions.md#the-gateway-trusts-the-hosts-roots-and-no-grant-writes-them)). The Shell and
+Python refuse, whatever policy permits, a change to those paths, to a hard link to one of their
+files, and to a directory that holds them. A `box.toml` grant over a hard link elsewhere to a root
+file is not judged.
 
 A request the gateway refuses gets a 403 with the header `x-strands-box-egress: refused`, and a body
 that says why. A `net:connect` refusal of a `CONNECT` arrives before the `200`, so the client never
-starts TLS. A policy refusal of a request to an HTTP MCP server gets a JSON-RPC error body.
+starts TLS. A policy refusal of a request to an HTTP MCP server gets a JSON-RPC error body. A
+request inside a `CONNECT` that the gateway can't read gets a 400 with the same header.
+
+A request the gateway doesn't refuse but can't complete gets a 502 with the header
+`x-strands-box-egress: failed`, and a body that says why. The header says that the gateway wrote
+the response. It doesn't say whether the request reached the server.
+
+### WebSocket
+
+A WebSocket handshake inside a `CONNECT` is one `websocket:connect`, in place of `http:request`. The
+gateway answers 400 to a handshake that isn't an HTTP/1.1 `GET` with `Connection: upgrade`,
+`Sec-WebSocket-Version: 13`, one `Sec-WebSocket-Key`, and no body. It answers 403 to a plain HTTP handshake, before any
+decision, and to a handshake to an HTTP MCP server. It adds the credential to
+the handshake and redacts the credential in the `101`, as for any request. It answers 502 to a
+`101` that doesn't name `websocket` as its `Upgrade` or doesn't carry the `Sec-WebSocket-Accept`
+for the handshake's key. It also answers 502 to a reply to a handshake that has no body framing,
+because the upstream connection stays open after a handshake.
+
+After the `101`, the gateway copies bytes both ways, unchanged, on every host, and asks policy
+nothing more. It doesn't read WebSocket frames, so it doesn't redact a credential in a message. A
+server refuses a key in its handshake reply. The gateway assumes that a server that has accepted the
+key doesn't send it back, and a server that copies request headers into a message breaks that. When
+one side closes, the gateway closes its write to the other side. After 300 seconds with no byte on
+either leg, it ends both connections.
 
 ### Cloud instance metadata
 
@@ -170,6 +242,25 @@ before the request leaves, but a name that resolves to one reaches policy. A pol
 needs two `forbid` rules on `net:connect`: one for the metadata hostnames `metadata.google.internal`
 and `metadata.azure.internal`, and one for the metadata addresses `169.254.*`, `fd00:ec2::254`,
 Azure WireServer `168.63.129.16`, Alibaba Cloud `100.100.100.200`, and the IPv6 link-local range.
+
+### A service on the operator's machine
+
+Inside a box, `localhost` is the box's own loopback, and `NO_PROXY` keeps it local. The reserved
+name `host.box.internal` is the surrounding OS's loopback; it isn't in `NO_PROXY`, so it reaches the
+gateway. The gateway decides `net:connect` on the name, maps it to `127.0.0.1` with no DNS lookup,
+decides the address (`ip4 = "127.0.0.1"`), and dials it from its own process. So a loopback `ip4`
+forbid also refuses the name, and a backend on the name still wins over the map. Shell `curl` and
+Monty `fetch()` don't refuse the name, so policy decides their requests too. See
+[`host.box.internal` names the surrounding OS's
+loopback](decisions.md#host-box-internal-names-the-surrounding-oss-loopback).
+
+Only `http://` works in practice: on `https://` the gateway checks the local service's
+certificate for `host.box.internal` against its trusted roots, which a local service seldom passes.
+Under a containerized Box, the name is the container's loopback.
+
+The gateway also refuses, before policy, a dial to its own listening address in any local spelling,
+because it would connect to itself. See [the gateway never dials its own
+listener](decisions.md#the-gateway-never-dials-its-own-listener).
 
 ## How responses reach the workload
 
@@ -181,7 +272,15 @@ Matches across chunk boundaries are redacted before delivery.
 
 HTTP MCP `tools/list` keeps bounded capture for each page and the existing schema-staging order
 ([runtime tool discovery](decisions.md#remote-tool-schemas-are-discovered-at-runtime-in-memory)).
-The default 16 MiB cap still applies to requests and these catalog responses.
+The gateway attaches the actual request's source identity and identifier to each captured page.
+The policy hook matches the response and keeps its catalog separate from other addresses and MCP
+sessions. See [separate HTTP catalog sources](mcp-discovery.md#separate-http-catalog-sources).
+The default 16 MiB cap still applies to these catalog responses, and to every request body the
+gateway reads whole. A `Content-Length` request body over the cap streams to the upstream instead,
+after policy judges its declared length, when nothing before the upstream reads it: no credential
+route matches the destination (a SigV4 route hashes the payload), no backend re-routes it, and it
+is not an MCP server's frame. A chunked body over the cap is refused, because its length is unknown
+when policy judges it.
 
 For an HTTP MCP `tools/call`, the gateway asks the server for an uncompressed reply, and copies the
 reply as it streams, after redaction, so policy history sees the bytes the workload saw. It hands the copy to the request's reply observer
@@ -256,7 +355,7 @@ forward each request. The route specifies which credential to add and grants no 
 |---|---|---|
 | An environment variable | `env://NAME` | Reads `NAME` from the environment of `box run` once, at startup, and swaps it in for a placeholder |
 | An AWS profile | `aws://PROFILE` | Signs each request with SigV4, resolving the named profile through the AWS SDK |
-| The AWS default chain | `aws://` (no profile) | Signs each request with SigV4, from the AWS SDK default credential provider chain (the host's ambient identity), and warns on every signed request |
+| The AWS default chain | `aws://` (no profile) | Signs each request with SigV4, from the AWS SDK default credential provider chain (the host's ambient identity), with a [warning](../user/egress.md#credential-sources) |
 
 ### The placeholder swap
 
@@ -286,13 +385,16 @@ flowchart LR
    the process sent it, and the request goes out only if `http:request` permits it.
 5. On the response, the gateway replaces each copy of the real secret in the headers and the body
    with `[REDACTED]`. On a credentialed request, it asks the server for an uncompressed response and
-   refuses a compressed one, so that every copy of the secret can be found.
+   refuses a compressed one, so that every copy of the secret can be found. A WebSocket's messages
+   after its `101` pass unchanged, as [WebSocket](#websocket) describes.
 
 A placeholder sent anywhere else authenticates nothing. The gateway forwards it unchanged to a
 destination with no route. The random value reveals no real credential to the receiving server.
 
 The gateway adds a secret only over TLS. It refuses a plain HTTP request to a bound destination
-before it adds any credential. See [credentials require TLS](decisions.md#a-secret-rides-only-tls).
+before it adds any credential, except to `host.box.internal` when every matching route names it
+exactly, with a port that no `[[agent.ingress]]` entry uses, and no backend. See [credentials
+require TLS](decisions.md#a-secret-rides-only-tls).
 
 `secret.placement` selects a header, HTTP basic auth, or a query parameter for the secret. See
 [placement keys](../user/egress.md#placement), [the operator selects the credential
@@ -310,7 +412,7 @@ request, and the gateway replaces the signature.
 
 Both forms resolve through the AWS SDK: `aws://PROFILE` resolves only the named profile (never the
 ambient env keys or instance metadata, and a missing profile is refused), and a bare `aws://`
-resolves the default chain, the host's ambient identity, which the box warns about on every request.
+resolves the default chain, the host's ambient identity, with a [warning](../user/egress.md#credential-sources).
 The decision
 [Both aws:// forms resolve through the AWS SDK and share one risk](decisions.md#a-bare-aws-resolves-the-default-credential-chain)
 states both forms and the writable-`~/.aws` cost.

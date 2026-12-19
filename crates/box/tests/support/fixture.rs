@@ -52,6 +52,30 @@ pub const PROJECT: &str = "{workspace}";
 /// case that did exactly that stopped testing anything once the refusal became per-`box_dir`.
 pub const BOX_DIR: &str = "{box_dir}";
 
+/// Bash that reads the box's gateway from `HTTP_PROXY`, for a workload that opens `/dev/tcp` itself.
+///
+/// It sets `gateway_host` and `gateway_port`, and `proxy_authorization`: the `Proxy-Authorization`
+/// line, with its line ending, that the credentials of the proxy URL make. Bash encodes the `Basic`
+/// form itself, because the workload's sandbox holds no base64 tool.
+pub const BASH_GATEWAY_CLIENT: &str = r#"gateway=${HTTP_PROXY#http://}; gateway=${gateway%/}
+credentials=${gateway%@*}; gateway=${gateway##*@}
+gateway_host=${gateway%:*}; gateway_port=${gateway##*:}
+alphabet=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/
+basic=
+for ((i = 0; i < ${#credentials}; i += 3)); do
+  n=0
+  for ((j = 0; j < 3; j++)); do
+    byte=0
+    if ((i + j < ${#credentials})); then printf -v byte %d "'${credentials:i+j:1}"; fi
+    n=$(((n << 8) | byte))
+  done
+  basic+=${alphabet:n>>18&63:1}${alphabet:n>>12&63:1}
+  if ((i + 1 < ${#credentials})); then basic+=${alphabet:n>>6&63:1}; else basic+==; fi
+  if ((i + 2 < ${#credentials})); then basic+=${alphabet:n&63:1}; else basic+==; fi
+done
+proxy_authorization="Proxy-Authorization: Basic $basic"$'\r\n'
+"#;
+
 /// The directory under the operator home the fixture declares as the agent's `HOME`.
 const AGENT_HOME: &str = "agent-home";
 
@@ -157,6 +181,8 @@ pub struct Request {
     agent: AgentTable,
     /// Whether the fixture declares an agent home at all.
     with_agent_home: bool,
+    /// Whether the policy's verdicts apply in log-only mode.
+    log_only: bool,
 }
 
 /// A host path as a rule reads it: `~/<relative>` when it is under `home`.
@@ -264,6 +290,7 @@ impl Request {
             environment: Vec::new(),
             agent: AgentTable::default(),
             with_agent_home: true,
+            log_only: false,
         }
     }
 
@@ -335,6 +362,12 @@ impl Request {
         self.operator_home.join("workspace")
     }
 
+    /// Apply the policy in log-only mode, through the `policy` key's table form.
+    pub fn log_only(mut self) -> Self {
+        self.log_only = true;
+        self
+    }
+
     /// Set a variable in the environment the creating run runs with.
     pub fn env(mut self, name: &str, value: &str) -> Self {
         self.environment.push((name.to_string(), value.to_string()));
@@ -350,7 +383,11 @@ impl Request {
             quoted(&root.display().to_string())
         );
         if !self.policy.as_os_str().is_empty() {
-            toml.push_str("policy = \"policy.dw\"\n");
+            if self.log_only {
+                toml.push_str("policy = { source = \"policy.dw\", enforcement = \"log_only\" }\n");
+            } else {
+                toml.push_str("policy = \"policy.dw\"\n");
+            }
         }
         for line in &self.top_level {
             toml.push_str(line);
@@ -632,15 +669,12 @@ pub fn execute_without_read_is_expressible() -> bool {
 
 /// Whether this host masks `/proc` and refuses a fresh procfs in a user namespace while still
 /// allowing the namespaces: the Kata-pod situation `[containment] private_proc = false` exists for.
-/// Never true off Linux. Probed on aarch64 only, where the masked-host tests run.
+/// Never true off Linux.
 ///
 /// A copy of `masked_proc_host` in the containment crate's `shared_proc_linux.rs`, forced by the
 /// crate boundary.
 #[cfg(target_os = "linux")]
 pub fn masked_proc_host() -> bool {
-    if !cfg!(target_arch = "aarch64") {
-        return false;
-    }
     use std::sync::OnceLock;
     static MASKED: OnceLock<bool> = OnceLock::new();
     *MASKED.get_or_init(|| {

@@ -1,11 +1,15 @@
 # Experimental native filesystem policy
 
-This experimental feature adds Dogwood checks to selected native file operations on macOS and Linux ARM64.
+This experimental feature adds Dogwood checks to selected native file operations on macOS and Linux ARM64 or x86-64.
 
 ### macOS requirements
-It requires macOS 27 or later and a binary built with the macOS 27 SDK or later.
+
+Enabling native filesystem policy requires macOS 27 or later and a binary built with the macOS 27 SDK or later.
 The binary must carry Apple's Endpoint Security entitlement and a valid signature.
 Endpoint Security is the macOS interface that lets a client decide selected operating system requests.
+
+These requirements apply only when native filesystem policy is enabled.
+Runs with the feature disabled use the [standard Box Core requirements](getting-started.md#before-you-start).
 
 ## Enable native filesystem policy
 
@@ -30,14 +34,16 @@ An absent table or `false` leaves native interception disabled, including in an 
 A selected but unavailable mechanism refuses startup. Box never silently disables the selected checks.
 Signed macOS release artifacts include the experiment's code; unsigned build artifacts do not establish its signing requirements.
 
-### Linux ARM64 requirements
+<a id="linux-arm64-requirements"></a>
+### Linux requirements
 
-Linux x86-64 builds refuse this feature during configuration validation, before creating Box state or starting a workload.
+Linux ARM64 and x86-64 builds can enable this feature when the host meets the requirements below.
 
 The host must support seccomp user notifications, descriptor injection, BPF Linux Security Module hooks, and BPF type information.
 BPF lets Box attach the checks that prevent delete and rename from affecting a replacement file.
 The checks use the kernel's file identity while the filesystem operation holds its locks.
 Testing used Amazon Linux 2023 on ARM64 with kernel `6.12.111-136.204.amzn2023.aarch64`.
+Development testing also used Linux x86-64 with kernel `6.12.115-140.210.amzn2023.x86_64`.
 Other kernels and distributions need qualification.
 
 Start the trusted Box process with `CAP_BPF` and `CAP_PERFMON` when any workload selects native checks.
@@ -50,8 +56,14 @@ Use the restricted capability set below to avoid retaining `CAP_SYS_ADMIN` after
 Missing capabilities or kernel support stop launch.
 For a command-line run, Box does not load these checks if every workload opts out.
 A library caller can create its configuration in `RunOptions::on_ready`.
-For that callback path, Box prepares available checks before runtime startup and reads configuration after the callback.
+Before runtime startup, Box reads an existing configuration to determine whether it needs these checks.
+An existing configuration that disables native policy avoids loading them.
+If the configuration is missing or cannot be parsed, Box prepares available checks so the callback can create or repair it.
+Box reads and validates the configuration again after the callback; the earlier read does not authorize the workload.
+If the callback changes an existing configuration from native policy off to on, Box refuses startup.
+Enable native policy before calling `run` in that case, because Box cannot load checks after dropping its loader capabilities.
 It discards unused checks when the resulting configuration opts out.
+Box still drops inherited loader capabilities when native policy is off.
 An opted-out run does not require these capabilities.
 These requirements apply to native interception; they do not change the prerequisites for ordinary Linux containment.
 
@@ -103,6 +115,13 @@ Later history-based rules cannot rely on observing those operations.
 Shell and network policy checks remain active.
 Kernel event delivery and trusted launcher setup can still add overhead.
 
+A nonempty [`filesystem.receive_mounts` array](config.md#incoming-mount-declarations) is incompatible
+with enabled native filesystem policy checks for the same process.
+On Linux, Box requires no separate experimental flag for incoming mount declarations. This build
+still rejects nonempty arrays because incoming mount forwarding is unavailable. Disabling native checks does not enable it. On macOS,
+any `receive_mounts` key rejects configuration loading, including an explicit empty array; omit
+the key there.
+
 ## Coverage and limits
 
 ### macOS
@@ -125,11 +144,16 @@ It uses a five-second deadline for descendant cleanup and callback draining.
 Startup checks subscriptions and removes path mutes that would suppress required events.
 It refuses startup if required events remain muted or any process mute exists.
 
-The signed tests cover detached-child cleanup and durable history across mode changes.
-They do not establish enforcement after the trusted Box process crashes or validate every shutdown failure.
-Production use still requires further review and tests for those failures.
+Native policy requires the trusted Box process to remain alive. On macOS, an uncatchable
+termination such as `SIGKILL` can leave a descendant running. That descendant can perform new
+file operations within its filesystem grants without Dogwood checks, even when policy denied
+those operations before Box stopped. Normal shutdown cleanup does not protect this case.
 
-### Linux ARM64
+The signed tests cover normal detached-child cleanup and durable history across mode changes.
+Standard-release support still requires the remaining failure review and tests.
+
+<a id="linux-arm64"></a>
+### Linux ARM64 and x86-64
 
 The adapter checks file opens, creation, unlink, rename, directory creation and removal, symbolic-link creation, and path-based truncation.
 Tests cover allowed and denied operations through agents, declared tools, and local MCP servers.
@@ -152,13 +176,42 @@ Policy checks use the resolved object, and effects use its pinned descriptor or 
 `O_NOFOLLOW` preserves the final-link restriction. Kernel magic links remain restricted.
 Other unsupported open flags and file kinds receive a refusal.
 
+Hard links are different names for the same file contents. Box checks the requested name against
+filesystem grants and policy. Denying one name does not deny every link to that file. An allowed
+write through another name changes the shared contents, including contents visible through a denied
+name or a name outside the workload grants. Those other names do not become accessible.
+
+Native entry handling has these limits in addition to baseline containment:
+
+- `renameat2` is supported only with zero flags. Box refuses nonzero flags, including
+  `RENAME_NOREPLACE` (refuse an existing destination), even when ordinary containment permits them.
+  GNU `mv` can request `RENAME_NOREPLACE` even for a plain move to a new name. With native
+  filesystem policy enabled, Box refuses that request with a permission error even when
+  filesystem grants and policy would permit the move.
+- A rename cannot replace an existing directory, including an empty directory. Moving a directory
+  to a new name is supported.
+- File and directory creation accept only the ordinary permission bits (`0000` through `0777`).
+  Native checks refuse creation with the sticky bit. Baseline containment already refuses
+  the set-group-ID and set-user-ID bits, whether native checks are enabled or disabled.
+
+These operations are refused before a Dogwood decision or file effect.
+The workload receives an operating-system permission error; the source and destination entries remain unchanged.
+
+For native rename cases, the [comparison suite](../dev/linux-native-tests.md#compare-shell-and-native-policy-events)
+uses a test program that calls `renameat` directly; it does not execute GNU `mv`.
+Its permitted rename cases do not establish that GNU `mv` works with native filesystem policy.
+
 An existing descriptor can carry later reads, writes, or directory listings without another Dogwood check.
 Linux permission changes remain subject to filesystem grants, without a fresh Dogwood permission-change check.
 The Linux adapter does not mediate standalone metadata queries or link-target reads.
 Outcome records distinguish descriptor delivery from later file effects.
 A descriptor's delivery does not prove that a subsequent write succeeded.
-Policy storage errors, worker failures, and expired processing deadlines stop Box.
-The kernel tests cover pending requests, process termination, detached descendants, and concurrent writes.
+Box stops on reported policy storage errors and worker failures. Fault-injection tests on ARM64 and x86-64 expose two unresolved limits:
+
+- A write can occur before a delayed policy-history flush reports a storage error. A storage error does not guarantee that the write was prevented.
+- A stalled policy-history lock can keep Box running beyond the tested 12-second shutdown limit.
+
+The kernel tests retain these failing controls and cover pending requests, process termination, detached descendants, and concurrent writes.
 Telemetry remains best effort: its bounded exporter queue can lose records under sustained load.
 Use the durable policy history and saved file effects when assessing enforcement.
 
@@ -186,9 +239,10 @@ Policies that select directory opens by operation must use `enumerate` on both L
 When `[limits]` has no explicit settings, `monty` is `true`, `file-attributes` is `false`, MCP argument wildcards
 are disabled, MCP executable names are bare, the agent declares no `[[agent.ingress]]`,
 no egress destination has a backend, `[gateway] upgrade_http` is empty, the box ID is `box-` and 16 hexadecimal digits,
-every process leaves `file-watching` disabled, and each telemetry target uses only the settings
+every process leaves `file-watching` disabled and declares no `mach` table, and each telemetry target uses only the settings
 an earlier build reads,
 configurations without process overrides retain version 21 when disabled and version 22 when enabled.
+These versions also require every process's `receive_mounts` array to be empty or omitted.
 An explicit process override requires record version 23.
 Two stdio MCP servers that share a program require record version 24.
 Setting [`file-attributes`](config.md#file-attributes) to `true` requires record version 25.
@@ -200,6 +254,7 @@ A box whose egress re-routes a destination to a [backend](egress.md) requires re
 An explicit `limits.shell.max_input` or `limits.shell.max_output` requires record version 31,
 including values equal to the defaults.
 A non-empty [`[gateway] upgrade_http`](config.md#gateway) requires record version 32.
+An explicit `limits.shell.max_stdin` requires record version 33.
 A box ID that a library caller supplied, other than `box-` and 16 hexadecimal digits, requires record
 version 34.
 Enabling [`file-watching`](config.md#file-watching) for any process requires record version 35.
@@ -209,13 +264,26 @@ Setting [`monty`](config.md#monty) to `false` requires record version 37.
 A box whose agent, tool, or local MCP server declares a [`deny_write`](config.md#agentfilesystem-and-toolnamefilesystem) list requires record version 38.
 A [`[secret-source.<scheme>]`](config.md#secret-sourcescheme) table, or a `secret.env` key on a route or a
 remote MCP server, requires record version 39.
+A [telemetry target](telemetry.md#include) that names `mcp_tool_calls` requires record version 40.
+A [`policy`](config.md#keys) table with `enforcement = "log_only"` requires record version 41.
+Record version 42 preserves each process's
+[`receive_mounts` array](config.md#incoming-mount-declarations). A record requires this version
+when any such array is nonempty; empty or omitted arrays do not require it. Record-format support
+does not enable mount forwarding. This build rejects nonempty arrays in Linux run configurations
+and any `receive_mounts` key in macOS run configurations before creating Box state.
+A `secret.type` key on a route or a remote MCP server requires record version 43.
+A [`mach`](config.md#mach-services) table on any tool or local MCP server requires record version 44.
+A `[limits]` table that sets `processes`, `memory`, `memory_soft`, or `cpu` requires record version 45.
+A [`credential` table](egress.md#several-credentials-on-one-route), a `secret.env` list, or a
+`required` key on a route or a remote MCP server requires record version 46.
+Setting [`[containment] private_proc`](config.md#containment) to `false` requires record version 47.
 When a configuration selects more than one of these features, it uses the highest required version
 and retains every selection. Older binaries refuse unsupported versions.
 
 To disable the experiment, change the global setting to `false`.
 Set `monty` to `true` before returning to a binary that supports only version 21.
 Remove all process overrides and `[limits]` settings, give each stdio MCP server its own
-program, set `file-attributes` to `false`, remove `file-watching` from every process, remove
+program, set `file-attributes` to `false`, remove `file-watching` and `mach` from every process, remove
 `[gateway] upgrade_http`, and give each telemetry target only `env://` or `secret://` bearer
 settings before returning to a binary that supports only version 21.
 If MCP argument wildcards are enabled, replace the stars with concrete arguments and disable
@@ -241,6 +309,27 @@ No. The adapter checks the operations listed in [Coverage and limits](#coverage-
 A file descriptor is a process's handle to an open file.
 Later reads or writes through that handle can occur without another open request or policy check.
 Changing policy does not revoke existing descriptors.
+
+### Can I deny a file that does not exist when the box starts?
+
+Yes, with a policy rule, in a directory that the agent cannot write. A Linux `deny` entry in
+`[agent.filesystem]` [must name a file that exists](config.md#agentfilesystem-and-toolnamefilesystem) when the box starts.
+Native checks decide each open when it happens, so a `forbid` rule covers a file that a program on
+the host creates, or renames onto a name, after the box starts. For a workspace at `~/project`, this
+rule denies every file whose name starts with `.env`:
+
+```
+permit(principal, action, resource);
+forbid(principal, action == Box::Action::"fs:read", resource)
+when { context.input.path like "~/project/.env*" };
+```
+
+The rule decides the agent's own reads only when native filesystem policy is on for the agent.
+It keeps a file's contents from the agent only where the agent cannot create files. An agent with a
+`write` grant on the directory can hard link the file to a name that the rule does not match, and
+read it there, because native policy does not check the link. A rename to another name and a
+symlink to the file stay denied. A read-only grant on the directory refuses the link. The limits in
+[Does this check every file access?](#does-this-check-every-file-access) also apply.
 
 ### Why add policy checks when containment already restricts files?
 
@@ -293,7 +382,8 @@ Read the recorded operation and outcome instead of treating every allow as a com
 
 The shutdown path terminates tracked descendants, including detached children, before interception stops.
 On macOS, descendant cleanup and callback draining share a five-second deadline.
-Tests cover normal detached-child cleanup, but not every shutdown failure or enforcement after the trusted process crashes.
+This describes normal shutdown. On macOS, an uncatchable termination such as `SIGKILL` can leave
+a descendant running without native policy checks; its filesystem grants still apply.
 
 ### Can I immediately return to an older binary?
 
@@ -303,7 +393,7 @@ Changing TOML alone does not rewrite the stored record.
 
 ## Validate the Linux build
 
-Run the kernel suite on a qualified ARM64 Linux host with passwordless `sudo`:
+Run the kernel suite on an ARM64 or x86-64 Linux host with the required kernel support and passwordless `sudo`:
 
 ```sh
 bash test-native-filesystem/run-linux.sh
@@ -316,7 +406,7 @@ A second build enables deliberate storage, registration, deadline, and worker fa
 The script stops on a failed build or test and prints the directory containing retained fixtures.
 
 Privileged tests require the private `box_native_kernel_tests` build setting.
-Deliberate faults additionally require `box_native_test_faults`.
+Deliberate faults also require `box_native_test_faults`.
 The script sets these values; ordinary `cargo test --all-features` runs the unprivileged unit tests without enabling them.
 Ordinary unit-test success does not replace this kernel suite.
 Neither setting is required to build or use the feature.
@@ -335,10 +425,11 @@ Record the source revision, source changes, and signed executable hash beside th
 The test package requires the binary path and bounds each workload to 60 seconds.
 Ordinary workspace tests do not need a signing identity.
 
-The required macOS unit-test job builds the feature and runs adapter and configuration tests.
-It tests the receipt checker and reports receipt freshness as informational.
+The required macOS unit-test jobs build the feature.
+`Unit Tests (box, macos-latest)` runs the adapter and configuration tests.
+`Unit Tests (others, macos-latest)` tests the receipt checker and reports receipt freshness as informational.
 An outdated or invalid receipt does not fail the job.
-Its summary distinguishes the automated adapter and startup tests from the full signed native enforcement suite.
+Its summary distinguishes the automated startup tests from the full signed native enforcement suite.
 That signed suite does not run in this job.
 Pull requests can merge without fresh signed native test evidence.
 The manual signed suite and receipt tool remain available.
@@ -370,7 +461,7 @@ The receipt covers workspace package sources and assets, build configuration, lo
 the native test package, its shared capture helper, and the unit-test workflow.
 Cargo supplies the workspace package list, including nested packages.
 Separate crate tests, examples, benchmarks, documentation, and unrelated workflows do not invalidate that receipt.
-The required macOS unit-test job also runs startup-refusal tests with and without the Cargo feature.
+`Unit Tests (others, macos-latest)` also runs startup-refusal tests with and without the Cargo feature.
 
 
 ## Run real-agent workloads

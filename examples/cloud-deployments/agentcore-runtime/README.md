@@ -34,14 +34,16 @@ python3.12 -m pip install -r requirements-deploy.txt
 python3.12 run-tests.py
 ```
 
-Preparation builds the pinned Box source and installs locked Python dependencies.
+Preparation builds Box v0.4.1 from commit `be2b33dd6e0d7b536657e4bb2bec282357a1e4b0`.
+The example pins this commit so that each build uses the same Box source, even after a new release.
+It installs locked Python dependencies.
 It records local binary and dependency hashes. Build outputs and invocation receipts stay outside Git.
 Use a fresh checkout and `--framework langchain` for the LangChain variant.
 The offline tests make no model calls. The LangChain graph tests also block socket connections.
 
 ## Tested scope
 
-The Box source pin is `e4ca8b80359b2213d684de31cd6ef32e0d61478a`.
+The recorded cloud checks below used Box source `e4ca8b80359b2213d684de31cd6ef32e0d61478a`.
 Recorded cloud checks used managed Runtime V2, Python 3.12, Linux ARM64, and a non-root operator.
 Strands 1.63.0 passed 24 assertions. LangChain 1.4.8 with LangChain AWS 1.9.1 passed 36 assertions.
 Both used `us.anthropic.claude-sonnet-4-6` through `us-west-2`.
@@ -53,3 +55,7 @@ The backend must enforce those properties in a production application.
 The Strands response checks cover selected confirmed fields. Intermediate model prose remains ungraded.
 The LangChain verifier checks structured facts before a trusted template renders the final response.
 Rebuilt packages require fresh run results. Existing cloud results do not qualify other platforms or configurations.
+
+## Storage that arrives after startup
+
+The separate [storage example](storage/) starts Box before Runtime attaches provider storage. It compares real file operations inside and outside the existing sandbox and checks persistence across a Runtime stop and resume. It needs no model access.

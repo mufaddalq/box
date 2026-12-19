@@ -5,6 +5,7 @@ use zeroize::Zeroizing;
 
 use crate::boundary::HeaderMap;
 use crate::error::{ProxyError, Result};
+use crate::proxy::websocket::{self, Key, Switched};
 
 /// A parsed HTTP/1.1 request read off the wire.
 #[derive(Debug)]
@@ -17,6 +18,27 @@ pub(crate) struct ParsedRequest {
     pub(crate) headers: HeaderMap,
     /// The request body (materialized, bounded by the read limit).
     pub(super) body: Vec<u8>,
+    /// A `Content-Length` body over the read limit, left unread for the gateway to stream; `body`
+    /// is then empty.
+    pub(super) streamed: Option<StreamedBody>,
+}
+
+/// A request body the gateway forwards without holding it: its declared length and its unread
+/// frames.
+pub(crate) struct StreamedBody {
+    /// The `Content-Length` the workload declared, which hyper enforces as it reads.
+    pub(crate) len: usize,
+    /// The unread body.
+    pub(crate) body: http_body_util::combinators::BoxBody<hyper::body::Bytes, std::io::Error>,
+}
+
+impl std::fmt::Debug for StreamedBody {
+    /// The length, never the payload.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamedBody")
+            .field("len", &self.len)
+            .finish()
+    }
 }
 
 /// The checked status and headers of an upstream response.
@@ -234,10 +256,12 @@ fn validate_transfer_coding_version(
     Ok(())
 }
 
-/// Read one request from its raw `head`, which the box judges, and hyper's decoded `body`.
+/// Read one request from its raw `head`, which the box judges, and hyper's decoded `body`. A
+/// `Content-Length` body over `max_body` is left unread in [`ParsedRequest::streamed`]; a chunked
+/// body over it is refused, because its length is unknown until it ends.
 pub(crate) async fn read_request<B>(head: &[u8], body: B, max_body: usize) -> Result<ParsedRequest>
 where
-    B: hyper::body::Body<Data = hyper::body::Bytes>,
+    B: hyper::body::Body<Data = hyper::body::Bytes> + Send + Sync + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let mut header_storage = [httparse::EMPTY_HEADER; 64];
@@ -260,8 +284,29 @@ where
     let mut headers = header_map_from(req.headers);
     let framing = explicit_body_framing(&headers)?;
     validate_transfer_coding_version(req.version, framing)?;
+    if let Some(BodyFraming::ContentLength(len)) = framing
+        && len > max_body
+    {
+        strip_hop_by_hop_headers(&mut headers)?;
+        headers.set("Content-Length", len.to_string());
+        let body = body
+            .map_err(|error| std::io::Error::other(error.into()))
+            .boxed();
+        return Ok(ParsedRequest {
+            method,
+            target,
+            headers,
+            body: Vec::new(),
+            streamed: Some(StreamedBody { len, body }),
+        });
+    }
     // RFC 7230 §3.3.3 rule 6: no framing means no body.
-    let body = collect(body, max_body).await?;
+    let body = collect(body, max_body).await.map_err(|error| match error {
+        ProxyError::ResponseLimit(_) => {
+            ProxyError::Intercept(format!("request body length exceeds limit {max_body}"))
+        }
+        error => error,
+    })?;
     strip_hop_by_hop_headers(&mut headers)?;
     if framing.is_some() {
         headers.set("Content-Length", body.len().to_string());
@@ -271,18 +316,19 @@ where
         target,
         headers,
         body,
+        streamed: None,
     })
 }
 
-/// Check the upstream's final response head and return its body without collecting it.
-pub(crate) fn read_response_head<B>(response: hyper::Response<B>) -> Result<(ResponseHead, B)> {
+/// Check the upstream's final response head and return its body without collecting it, and the
+/// proof of a checked `101`. `handshake` is the key of the request's WebSocket handshake.
+pub(crate) fn read_response_head<B>(
+    response: hyper::Response<B>,
+    handshake: Option<&Key>,
+) -> Result<(ResponseHead, B, Option<Switched>)> {
     let (mut head, body) = response.into_parts();
     let status = head.status.as_u16();
-    if status == 101 {
-        return Err(ProxyError::Intercept(
-            "HTTP protocol upgrades are not supported".to_string(),
-        ));
-    }
+    let accepting = websocket::check_reply(handshake, status, &head.headers)?;
     let mut headers = HeaderMap::from_pairs(head.headers.iter().map(|(name, value)| {
         (
             name.as_str().to_string(),
@@ -290,11 +336,19 @@ pub(crate) fn read_response_head<B>(response: hyper::Response<B>) -> Result<(Res
         )
     }));
     let framing = explicit_body_framing(&headers)?;
+    if handshake.is_some() && framing.is_none() && !matches!(status, 101 | 204 | 304) {
+        return Err(ProxyError::Intercept(
+            "a reply to a WebSocket handshake has no body framing".to_string(),
+        ));
+    }
     validate_transfer_coding_version(
         Some(u8::from(head.version == hyper::Version::HTTP_11)),
         framing,
     )?;
     strip_hop_by_hop_headers(&mut headers)?;
+    let switched = accepting
+        .map(|accepting| accepting.check(&headers))
+        .transpose()?;
     // Pass on the header case, not the upstream's reason phrase.
     head.extensions.remove::<hyper::ext::ReasonPhrase>();
     Ok((
@@ -304,6 +358,7 @@ pub(crate) fn read_response_head<B>(response: hyper::Response<B>) -> Result<(Res
             header_case: head.extensions,
         },
         body,
+        switched,
     ))
 }
 
@@ -369,6 +424,7 @@ pub(super) fn write_request(
     target: &str,
     headers: &HeaderMap,
     body_len: usize,
+    websocket: bool,
 ) -> Result<Zeroizing<String>> {
     let nominated = connection_nominated_headers(headers)?;
     // The head buffer is where the attached credential is serialized, so it is wiped on drop. The
@@ -388,7 +444,11 @@ pub(super) fn write_request(
         }
         push_header_line(&mut out, name, value);
     }
-    out.push_str("Connection: close\r\n");
+    out.push_str(if websocket {
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+    } else {
+        "Connection: close\r\n"
+    });
     write_content_length_and_terminator(&mut out, method, body_len);
     Ok(out)
 }
@@ -561,7 +621,7 @@ mod tests {
         let headers = HeaderMap::from_pairs([("Host".to_string(), "h".to_string())]);
 
         for method in ["GET", "HEAD", "DELETE", "OPTIONS", "get"] {
-            let head = write_request(method, "/zen", &headers, 0).unwrap();
+            let head = write_request(method, "/zen", &headers, 0, false).unwrap();
             assert!(
                 !head.to_ascii_lowercase().contains("content-length"),
                 "{method} with no body must omit Content-Length: {}",
@@ -574,7 +634,7 @@ mod tests {
         }
 
         for method in ["POST", "PUT", "PATCH"] {
-            let head = write_request(method, "/x", &headers, 0).unwrap();
+            let head = write_request(method, "/x", &headers, 0, false).unwrap();
             assert!(
                 head.contains("Content-Length: 0"),
                 "{method} frames its empty body so the origin does not wait: {}",
@@ -583,7 +643,7 @@ mod tests {
         }
 
         // A GET that does carry a body is framed — the omission is for a *bodyless* request only.
-        let with_body = write_request("GET", "/x", &headers, 5).unwrap();
+        let with_body = write_request("GET", "/x", &headers, 5, false).unwrap();
         assert!(with_body.contains("Content-Length: 5"));
     }
 
@@ -673,7 +733,7 @@ mod tests {
     fn write_refreshes_content_length() {
         let mut headers = HeaderMap::new();
         headers.append("Content-Length", "9999"); // stale
-        let s = write_request("POST", "/", &headers, 3).unwrap();
+        let s = write_request("POST", "/", &headers, 3, false).unwrap();
         assert!(s.contains("Content-Length: 3\r\n"));
         assert!(!s.contains("9999"));
     }
@@ -700,7 +760,7 @@ mod tests {
             ("X-End-To-End".to_string(), "keep".to_string()),
         ]);
 
-        let wire = write_request("POST", "/", &headers, 4)
+        let wire = write_request("POST", "/", &headers, 4, false)
             .unwrap()
             .to_ascii_lowercase();
         for removed in [

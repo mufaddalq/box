@@ -127,6 +127,10 @@ server. It attempts to run ordinary `npx` inside the agent's sandbox. Add the de
 to the harness entry to select the MCP server. The same applies to every `stdio` server whose
 `command` has arguments.
 
+The Playwright entry shows how the settings match. To load a page, its browser also needs the box's
+proxy URL from the server: see
+[clients that ignore the proxy credentials](egress.md#clients-that-ignore-the-proxy-credentials).
+
 For an `http` server, use a URL whose hostname or IP address appears in that server's `destinations`
 in `box.toml`. An unmatched host does not select that server's MCP rules, even if it reaches the
 same application. The URL must also satisfy network and HTTP policy.
@@ -136,6 +140,17 @@ same application. The URL must also satisfy network and HTTP policy.
 A per-tool rule names a tool as `<server>::Action::"<tool>"`, and reads that tool's arguments as
 `context.input.<argument>`. The namespace is the server name with each character other than a
 letter, a digit, or `_` changed to `_`, so `my-server` becomes `my_server`.
+
+An argument keeps its exact name, even when it isn't a plain name such as `zone-id`, `x-api-key`,
+or `if`. Quote that name, with `has` and with brackets:
+
+```cedar
+forbid (principal, action == dns::Action::"list_records", resource)
+when { context.input has "zone-id" && context.input["zone-id"] == "private-zone" };
+```
+
+A `when temporal` or `unless temporal` clause can't name an argument like this: it reads only
+arguments with plain names.
 
 `policy generate-schema` starts each declared server, reads its `tools/list`, and writes the
 per-tool actions and their argument types:
@@ -148,10 +163,57 @@ per-tool actions and their argument types:
 arguments of each tool. A JSON `integer` or `number` is a `Long`, and an `enum` is its base type.
 A `type` list of one type and `null` is that type.
 
+A string with `format: date` or `format: date-time` is a `datetime`, and one with
+`format: duration` is a `duration`, so a rule compares it with `datetime("…")` or `duration("…")`,
+as in `context.input.since < datetime("2024-01-01")`. Box reads an RFC 3339 date or date-time,
+including an offset such as `+00:00` and more than three fractional digits. It does not read a
+date-time with no offset, which a server may read in its own time zone, or a leap second (`:60`).
+A date alone reads as midnight UTC, even for a `date-time` argument. A server that accepts a date
+there and reads it as midnight in its own zone acts on a different instant. Box reads an ISO 8601
+duration such as `PT1H30M` or `P2W`, with a day as 24 hours, but not one with years or months,
+whose length varies. Both drop digits past the millisecond, so `2024-01-01T00:00:00.0001Z` reads
+as `datetime("2024-01-01")`: compare with `<` or `>=` at a boundary. A value that is not one is
+refused with `internal_fault`. If the argument's union also allows a plain string, the value fills
+that member instead, so a rule that must also hold for such values has to guard that member too.
+Per-tool history holds the same Cedar value, for an argument and for a field of the tool's
+`structuredContent`.
+
+An object argument exposes its declared properties to policy. If its schema allows extra fields
+(`additionalProperties` is absent, `true`, or a schema), those fields reach the server but are absent
+from policy input and per-tool history. For a free-form object with no declared properties, a rule
+can check that the argument is present with `has`, but cannot inspect its contents. Box refuses extra
+fields when the object declares `additionalProperties: false`. Required fields and the types of
+declared fields remain checked. Box reports `internal_fault` when arguments fail these checks.
+These objects are records, so policies using entity tag operations such as `hasTag` fail validation.
+Box refuses an argument schema that combines `additionalProperties: false` with `$ref`, `anyOf`, or
+`oneOf` without a `type` field. Put the restriction on the object schema itself.
+Box refuses root `anyOf` and `oneOf` alternatives that introduce fields absent from the root's
+declarations; put these unions inside object properties. A root with declared properties and no
+`$ref` can keep alternatives using `required`, `minProperties`, `maxProperties`, `type`, `const`,
+`enum`, or `not` over those constraints, plus `title`, `description`, and `$comment`. Alternatives may
+also constrain declared
+fields through `properties`, including nested fields declared in objects with `type: "object"` and
+no `$ref`. For example, a root that declares `kind` and `path` can keep an alternative with
+`properties: {"kind": {"const": "file"}}` and `required: ["path"]`. Other alternative keywords are
+refused. Box checks the root's declared fields but does not evaluate the alternatives' constraints.
+
+Box can't read some input schemas, for example a `$defs` name with a hyphen. Box leaves such a tool
+out and prints a warning that names it. The other tools of the server work as usual. The agent
+still sees the left-out tool in `tools/list`, but Box refuses each call to it, and a rule that names
+it doesn't load. `policy generate-schema` and `box run` print the same warning:
+
+```text
+strands-box: warning[B0403]: MCP server "repro" tool "create_account" is left out, and its calls are refused: unexpected token `-`
+```
+
 An argument that can have more than one type, from `anyOf`, `oneOf`, or a `type` list, is a record
 with one optional field for each type: `typeChoice0`, `typeChoice1`, and so on, in the server's
 order. Box puts the value in every field whose type matches, and refuses a call whose value
-matches none. Test the field with `has` before you compare it:
+matches none. For an open object member that declares properties, a nonempty value must contain at
+least one of those properties. Undeclared fields alone cannot select that member. An empty object
+still matches a member with no required fields, and a free-form member accepts any object.
+For array members, the same check applies to their object elements, including through nested arrays.
+Test the field with `has` before you compare it:
 
 ```cedar
 forbid (principal, action == deepwiki::Action::"ask_wiki_question", resource)
@@ -268,7 +330,8 @@ Key it on `::response`, and require `output.reply` to be `result`:
   unreadable reply fails. A `forbid` that fires when an earlier output said something can be
   avoided that way.
 - Tool outputs are stored in local history in `box_dir`, next to the inputs Box already stores.
-  They never go to telemetry.
+  They reach telemetry, in clear text, only on a target that names `mcp_tool_calls`. See
+  [a tool call](telemetry.md#a-tool-call).
 
 Box doesn't record `::error` for an MCP call, and the load refuses a rule that reads one, or that
 compares `output.reply` with a value other than the five above.
@@ -301,8 +364,8 @@ that `forbid` and the per-tool action. The agent gets each refusal as an MCP err
 | Two MCP tables `declare overlapping wildcard commands` | The wildcard entries can match the same request, so Box refuses to start. Give them fixed arguments that distinguish them. An exact entry may overlap a wildcard entry; the exact entry takes priority. |
 | `MCP command matches multiple servers` | No exact entry matched, and more than one wildcard entry matched the received command. The launch is refused. |
 | The harness shows the server with zero tools | A rule refuses `tools/list` for the server. |
-| `the MCP tool catalog is not accepted` | The agent called a tool before the server's `tools/list` succeeded. |
-| `the tool is not in the accepted MCP catalog` | The server's `tools/list` does not name the tool, spelled exactly. |
+| `the MCP tool catalog is not accepted` | Box has no accepted tool list for this call. For a remote server, use `tools/list` to fetch one complete list (up to 256 pages) at the same address with the current session ID, if present. Retry once if the tool is listed and its inputs still match. If your client cannot finish the list or the retry fails, stop and report the server and error. |
+| `the tool is not in the accepted MCP catalog` | The server's `tools/list` does not name the tool, spelled exactly. Or Box left the tool out because it can't read the tool's input schema, and printed `warning[B0403]` naming the tool. See [step 3](#step-3-find-the-tool-and-argument-names). |
 | A refusal that says `[default-deny]` | No `mcp:call` permit names the server. |
 | A refusal that says `[default-deny]`, and the startup warning `a per-tool rule never loaded` printed | Box cannot enforce a per-tool rule and refuses the calls it can identify. See [When a rule cannot load](#when-a-rule-cannot-load) for causes and fixes. |
 | A refusal that names an `@id` | That `forbid` matched, on `mcp:call` or on the per-tool action. |

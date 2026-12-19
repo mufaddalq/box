@@ -56,6 +56,7 @@ class MacOSReleaseTests(unittest.TestCase):
         from test_release_source import workflow_command
 
         command = workflow_command("Record the macOS build features")
+        # A release receipt follows the selected source, including older tags that used the flag.
         for index, defaults in enumerate([[], ["experimental-idle-flush"]]):
             with self.subTest(defaults=defaults):
                 source = self.root / str(index)
@@ -64,9 +65,10 @@ class MacOSReleaseTests(unittest.TestCase):
                 (crate / "src/lib.rs").write_text("")
                 manifest = (
                     '[package]\nname = "strands-box"\nversion = "0.1.1"\nedition = "2021"\n'
-                    '[features]\nexperimental-idle-flush = []\nnative-filesystem-policy = []\n'
+                    '[features]\nnative-filesystem-policy = []\n'
                 )
                 if defaults:
+                    manifest += "experimental-idle-flush = []\n"
                     manifest += "default = " + json.dumps(defaults) + "\n"
                 (crate / "Cargo.toml").write_text(manifest)
                 (source / "dist").mkdir()
@@ -252,6 +254,18 @@ class MacOSReleaseTests(unittest.TestCase):
         self.assertEqual(set(p.name for p in (app / "Contents/MacOS").iterdir()), set(release.BINARIES))
         entitlement = plistlib.loads((app.parent / "SIGNING_METADATA/Box.entitlements").read_bytes())
         self.assertEqual(entitlement, {release.ENTITLEMENT: True})
+
+    def test_bundle_accepts_a_preview_and_carries_its_release_version(self):
+        binaries = self.root / "bin"
+        release.unpack_build(self.build(), binaries)
+        app = release.prepare_bundle(binaries, self.root / "artifact", "0.3.0-preview.1")
+        info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+        self.assertEqual(info["CFBundleVersion"], "0.3.0")
+        self.assertEqual(info["CFBundleShortVersionString"], "0.3.0")
+        for version in ("0.3.0-preview.0", "0.3.0-preview.01", "0.3.0-rc.1"):
+            with self.subTest(version=version):
+                with self.assertRaisesRegex(Exception, "Invalid release version"):
+                    release.prepare_bundle(binaries, self.root / version, version)
 
     def test_profile_selection_enables_profile_fetching_and_helpers_use_developer_id(self):
         self.assertEqual(release.manifest("ABCDEFGHIJ", "profile"), {

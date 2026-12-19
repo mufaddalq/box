@@ -9,6 +9,9 @@
 
 #![warn(missing_docs, unreachable_pub)]
 
+/// The voice of this crate's stderr messages, which `diagnostics::diag!` reads.
+const DIAGNOSTIC_SOURCE: diagnostics::Source = diagnostics::Source::StrandsBox;
+
 mod effect;
 mod fallback;
 mod floor;
@@ -18,6 +21,7 @@ mod memory;
 mod network;
 mod program;
 mod resolve;
+mod writes;
 
 pub use effect::{
     EffectAttempt, EffectInterceptor, EffectOutcome, EffectPermit, EffectResult, FsOperation,

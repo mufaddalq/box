@@ -18,10 +18,9 @@ enforcement point.
 
 ## Public Interface
 
-A standalone build of this package exports **62 names with `--all-features`, and 54 by default.**
-The adapter features add six names. The `experimental-idle-flush` feature adds two timer types.
-The Box package enables these features in its own composition; it does not change this
-package's default feature set.
+A standalone build of this package exports **65 names with `--all-features`, and 58 by default.**
+Every build exports the two history timer types. Box enables the three adapter features,
+which add seven names.
 
 `PrincipalKind` left on 2026-08-18. The three enforcement-point principals collapsed into one
 `Agent`, so a kind enum named a distinction that no longer exists.
@@ -37,18 +36,19 @@ package's default feature set.
 | `ApprovedPath`, `PathResolver`, `PathRefusal` | The resolved path a `Request::Fs` demands, the only public minter of one, and why a mint fails. |
 | `Decision`, `DenyReason`, `RuleId` | Authorization verdict and determining rule. |
 | `Outcome`, `Delivery`, `FsResult` | One completed effect, submitted as history. |
-| `PendingToolResponse`, `McpReply` | The per-tool `::response` an allowed `tools/call` owes, from `refine_tool_call` to `record_tool_response` (or `record_tool_reply`, which reads the reply frame and its `structuredContent`), and how the call ended. |
+| `PendingToolResponse`, `McpReply` | The per-tool `::response` an allowed `tools/call` owes, from `refine_tool_call` to `record_tool_response` (or `record_tool_reply`, which reads the reply frame and its `structuredContent`), and how the call ended. `McpReply::as_str` spells the end as `output.reply` does. |
 | `EffectivePolicy`, `ENGINE_ID` | Active engine and source identity. |
 | `PolicyError` | Startup, history-recording, and history-flush errors. |
 | `PolicyCheck`, `Finding`, `RuleRef`, `Location` | What `check` finds in a policy: each finding's message, rules, source location, and help. |
 | `SchemaStage`, `PolicyDiagnostic`, `PolicyStagingError` | Runtime MCP schema staging results and errors. |
 | `generate_mcp_schema`, `validate_mcp_schema_composition`, `compose_action_schema`, `McpSchemaError` | MCP schema generation, validation, composition, and errors. |
+| `generate_mcp_schema_with_omissions`, `OmittedTool` | MCP schema generation that leaves out each tool whose own schema does not generate or compose with the Box schema, and the tool it left out. `ToolCatalogs::take_omitted` returns the tools that staging left out, for the box to report. |
 | `event_schema_source` | The embedded Dogwood event schema text. |
 | `DecisionObserver` | A synchronous sink for each policy verdict. |
 | `ToolGrammar`, `ToolGrammars`, `ToolGrammarError` | One checked tool grammar from its `box.toml` table, the set a box installs with no two that share a name or a program, the action schema with their actions, and why one is refused. |
 | `GrammarBindings`, `BindingRefusal` | The engine's tool grammars bound to each tool's opened program file and called name, which `PolicyEngine::bound_by` installs for the engine's life, and why declaring a tool or installing bindings from another engine is refused. |
-| `EgressPolicyInterceptor` (`egress-adapter`), `ShellPolicyInterceptor` (`shell-adapter`), `ScriptPolicyInterceptor`, `ScriptPermit`, `ScriptRefusal`, and `RenameDestination` (`script-adapter`) | One adapter per enforcement point, each behind its own feature. |
-| `HistoryFlusher`, `HistoryFlushSnapshot` (`experimental-idle-flush`) | Own one timer and observe its completed flush calls. |
+| `EgressPolicyInterceptor` and `ReplyReader` (`egress-adapter`), `ShellPolicyInterceptor` (`shell-adapter`), `ScriptPolicyInterceptor`, `ScriptPermit`, `ScriptRefusal`, and `RenameDestination` (`script-adapter`) | One adapter per enforcement point, each behind its own feature. `ReplyReader` reads one remote `tools/call` reply body, plain JSON or Server-Sent Events, as it grows, and finds the JSON-RPC reply to its request. |
+| `HistoryFlusher`, `HistoryFlushSnapshot` | Own one timer and observe its completed flush calls. |
 
 The lifecycle is:
 
@@ -74,6 +74,13 @@ example after the clock steps back. The outcome is kept and recorded before the 
 treat it as recorded: record a tool call's own response after it too.
 `open` validates the sources, recovers the store, and installs the current source set.
 `validate` checks source text in memory. `effective` returns the engine and source identity.
+
+`PolicyEngine::log_only()` returns the same engine in log-only mode, for its whole life. A
+`Forbidden` or `NoMatch` denial for a request that has a `RequestId` (or, for a per-tool call, a
+pending response) comes back as `Decision::Allow` with `would_deny` set to the denial's reason,
+attribution and rule unchanged. An engine with no authored policy, a `PolicyPending` or
+`InternalFault` denial, a degraded MCP tool, and a denial without a token still deny. The observer sees the same verdict the caller gets.
+`Decision::would_deny()` reads it, and `None` means the verdict was applied.
 
 Two calls sit off the lifecycle:
 
@@ -175,7 +182,8 @@ a rule could not read off the action.
 
 Every action accepts `Box::Agent`, so the principal narrows nothing and a rule that leaves it
 unconstrained is the same rule as one naming it. The **action** is what scopes a rule. The egress
-gateway raises `Box::Action::"net:connect"` and `Box::Action::"http:request"`. The shell raises
+gateway raises `Box::Action::"net:connect"`, `Box::Action::"http:request"`, and
+`Box::Action::"websocket:connect"`. The shell raises
 `Box::Action::"shell:exec"` and `Box::Action::"shell:spawn"`. An MCP stream raises
 `Box::Action::"mcp:call"`, and a generated tool refinement raises
 `<normalized-server>::Action::"<tool>"`. Either interpreter raises `fs:*`.
@@ -214,7 +222,7 @@ load refuses an `operation` guard under no action.
 |---|---|---|
 | `Fs` | one `Box::Action` selected by `operation` | `path: &ApprovedPath`, `operation: FsOperation` |
 | `Connect` | `Box::Action::"net:connect"` | `host: &str`, `ip: Option<IpAddr>`, `port: u16` |
-| `Http` | `Box::Action::"http:request"` | `host: &str`, `port: u16`, `method: &str`, `path: &str`, `body_bytes: usize`, `intercepted: bool` |
+| `Http` | `Box::Action::"http:request"`, or `Box::Action::"websocket:connect"` when `websocket` | `host: &str`, `port: u16`, `method: &str`, `path: &str`, `body_bytes: usize`, `intercepted: bool`, `websocket: bool` |
 | `ShellExec` | `Box::Action::"shell:exec"` | `command`, `program`, `args`, `cwd` |
 | `ShellSpawn` | `Box::Action::"shell:spawn"` | the same, plus `program_path` |
 | `McpCall` | `Box::Action::"mcp:call"`, or `<normalized-server>::Action::"<tool>"` when `tool` and `arguments` are present | `server`, `method`, `tool`, `prompt`, `uri`, `arguments` |
@@ -224,7 +232,9 @@ decision and records no event, so a rule cannot read a response's attributes.
 
 `PolicyEngine::decide` returns `Decision::Allow` for a clean explicit permit. Explicit
 forbids, unmatched requests, representation faults, and evaluation faults return
-`Decision::Deny`. Treat every verdict other than `Allow` as denial.
+`Decision::Deny`. Treat every verdict other than `Allow` as denial. In log-only mode a recorded
+forbid or unmatched request returns `Allow` with `would_deny` set instead; see `PolicyEngine::log_only`
+above.
 
 | Deny reason | Meaning |
 |---|---|
@@ -413,6 +423,7 @@ fn submit(policy: &PolicyEngine, request_id: &RequestId) -> Result<(), PolicyErr
             delivery: Delivery::Completed { bytes: 512 },
             status: Some(200),
             intercepted: true,
+            websocket: false,
         },
     )
 }
@@ -427,14 +438,16 @@ Other facts in those events remain available until normal history pruning remove
 | Variant | Records |
 |---|---|
 | `Connect` | `host`, `port`, `address`, `connected` |
-| `Http` | `host`, `port`, `method`, `path`, `delivery`, `status`, `intercepted` |
+| `Unresolved` | `host`, `port`, always as a `net:connect` response with `output.connected` false |
+| `Http` | `host`, `port`, `method`, `path`, `delivery`, `status`, `intercepted`, `websocket` |
 | `ShellRun` | `command`, `program`, `args`, `cwd`, `status` |
 | `ShellSpawn` | the same, plus `program_path` |
 | `Fs` | `path`, `operation`, `result` |
 
 An admitted HTTP request records one outcome when its exchange ends. Completed, partial,
 or uncertain delivery records `http:request::response`; a definite delivery failure records
-`http:request::error`. Once the request is sent, the gateway waits for the upstream response to
+`http:request::error`. A WebSocket handshake records `websocket:connect::response` or
+`websocket:connect::error` the same way, with no `input.body_bytes`. Once the request is sent, the gateway waits for the upstream response to
 complete, fail, or reach its deadline before recording the outcome. The response event's
 `input.body_bytes` is the recorded count of request bytes known to have reached the operating
 system. Its `output.status` is the received reply status. An exchange that got no reply records
@@ -473,7 +486,9 @@ event into history before it decides, and the event carries no verdict, so a
 `::request` predicate matches an attempt that was **refused**. A rule of the form "you
 may write only after reading the approval" written against `::request` is satisfied by
 asking for the approval and being denied. A `::response` exists only for an effect
-that happened, because only `PolicyEngine::record` emits one.
+that happened, because only `PolicyEngine::record` emits one. A connect is the exception:
+its `::response` also records a connect that failed, so a rule that needs an open socket
+names `output.connected: true`.
 
 Rules written against history:
 
@@ -481,11 +496,12 @@ Rules written against history:
   carries it as delivered. Pin the event kind (`::request` or `::response`) in
   a predicate so a sum reads one quantity.
 - A window measures elapsed seconds. A rule over `net:connect` counts one event
-  per pinned address; a rule over `http:request` counts one per exchange.
-- A `Connect` outcome records `host` and `port`. `connected`, the `status` on a `ShellRun`
-  or `ShellSpawn` outcome, and the failure category of a `Delivery` reach no event, so a
-  failure-rate rule over them matches nothing. An `Fs` outcome is the exception: it records
-  `result`.
+  per pinned address, and one for a host that fails to resolve; a rule over
+  `http:request` counts one per exchange.
+- A `Connect` outcome records `host` and `port`, always as a `::response`. The failure category
+  of a `Delivery` reaches no event, so a failure-rate rule over it matches nothing. `Connect`,
+  `Unresolved`, `Fs`, `ShellRun`, and `ShellSpawn` outcomes record `output.connected`,
+  `output.result`, and `output.status`.
 - Every window is bounded because each temporal operator carries an interval. The monitor
   drops state outside each rule's window. After each 10,000 submitted events, the durable
   engine attempts a checkpoint. A successful checkpoint snapshots monitor state and removes
@@ -509,15 +525,10 @@ history-based prerequisites. The adapter does not erase or convert existing hist
 <a id="experimental-idle-history-flushing"></a>
 ## Periodic history persistence
 
-The `experimental-idle-flush` feature in `crates/policy/Cargo.toml` adds an owned timer
-for periodic persistence. The pinned public `dogwood-local-engine = "=1.1.2"` package
-provides the required durability and flush interfaces. This feature is not enabled
-by default in the standalone policy package.
-
-`PolicyEngine::open` uses per-event persistence, even when the feature is compiled in.
-The caller must select periodic persistence explicitly. The Box package enables the
-feature by default and makes that selection; see its
-[history persistence settings](../box/README.md#experimental-history-timer).
+`PolicyEngine::open` persists each event before returning unless its caller selects periodic
+persistence. The policy crate exposes the timer and flush methods in every build. Remove
+`experimental-idle-flush` from Cargo dependency feature lists when upgrading.
+Box selects periodic persistence for each [hosted run](../box/README.md#history-persistence).
 For another composition, select periodic persistence and start one timer on the same
 `Arc<PolicyEngine>`:
 

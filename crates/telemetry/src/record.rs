@@ -26,6 +26,8 @@ pub enum Signal {
     ControlPlane,
     /// One MCP invocation that matches no declared command.
     McpUnmatched,
+    /// One MCP tool call's own arguments and output, in clear text, and how it ended.
+    McpToolCalls,
 }
 
 impl Signal {
@@ -40,6 +42,7 @@ impl Signal {
             Self::AgentMetrics => "agent_metrics",
             Self::ControlPlane => "control_plane",
             Self::McpUnmatched => "mcp_unmatched",
+            Self::McpToolCalls => "mcp_tool_calls",
         }
     }
 
@@ -55,10 +58,14 @@ impl Signal {
         vec![Self::PolicyDenied, Self::PolicyPermitted]
     }
 
-    /// Every signal, which is what a target receives when it names none.
+    /// What a target receives when it names none: every signal except [`Self::McpToolCalls`].
     #[must_use]
     pub fn default_signals() -> Vec<Self> {
-        Self::EVERY.to_vec()
+        // A tool call carries its values in clear text, so it reaches only a target that names it.
+        Self::EVERY
+            .into_iter()
+            .filter(|signal| *signal != Self::McpToolCalls)
+            .collect()
     }
 
     /// The signals every target receives, whatever it names.
@@ -89,6 +96,7 @@ impl Signal {
             Self::AgentMetrics => opentelemetry::logs::Severity::Trace3,
             Self::ControlPlane => opentelemetry::logs::Severity::Info2,
             Self::McpUnmatched => opentelemetry::logs::Severity::Info3,
+            Self::McpToolCalls => opentelemetry::logs::Severity::Info4,
         }
     }
 
@@ -112,13 +120,14 @@ impl Signal {
             Self::AgentMetrics => 4,
             Self::ControlPlane => 5,
             Self::McpUnmatched => 6,
+            Self::McpToolCalls => 7,
         }
     }
 
     /// How many slots such a set needs.
-    pub(crate) const SLOTS: usize = 7;
+    pub(crate) const SLOTS: usize = 8;
 
-    const EVERY: [Self; 7] = [
+    const EVERY: [Self; 8] = [
         Self::PolicyDenied,
         Self::PolicyPermitted,
         Self::AgentTrace,
@@ -126,6 +135,7 @@ impl Signal {
         Self::AgentMetrics,
         Self::ControlPlane,
         Self::McpUnmatched,
+        Self::McpToolCalls,
     ];
 }
 
@@ -351,6 +361,117 @@ impl McpUnmatched {
     }
 }
 
+/// One MCP tool call: the arguments it was decided with, and how it ended.
+#[derive(Debug, Clone)]
+pub struct McpToolCall {
+    server: String,
+    tool: String,
+    arguments: Option<crate::tool::ToolFields>,
+    reply: Option<String>,
+    output: Option<crate::tool::ToolFields>,
+    phase: ToolCallPhase,
+    correlation: crate::Correlation,
+    unix_nanos: u128,
+}
+
+/// Which half of one tool call a record states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolCallPhase {
+    /// The call was decided, and its arguments are what policy judged.
+    Called,
+    /// The call ended, however it ended.
+    Completed,
+}
+
+impl ToolCallPhase {
+    pub(crate) fn event_name(self) -> &'static str {
+        match self {
+            Self::Called => "strands.box.mcp.tool.call",
+            Self::Completed => "strands.box.mcp.tool.completion",
+        }
+    }
+}
+
+impl McpToolCall {
+    /// Record one decided call's `server`, `tool`, and `arguments`, flattened into fields.
+    #[must_use]
+    pub fn called(server: &str, tool: &str, arguments: &serde_json::Value) -> Self {
+        Self {
+            server: bounded(server),
+            tool: bounded(tool),
+            arguments: Some(crate::tool::ToolFields::of(arguments)),
+            reply: None,
+            output: None,
+            phase: ToolCallPhase::Called,
+            correlation: crate::Correlation::current(),
+            unix_nanos: now_unix_nanos(),
+        }
+    }
+
+    /// Record how one call ended, with `reply` naming the end and `output` the tool's
+    /// `structuredContent`, flattened into fields like arguments.
+    #[must_use]
+    pub fn completed(
+        server: &str,
+        tool: &str,
+        reply: &str,
+        output: Option<&serde_json::Value>,
+    ) -> Self {
+        Self {
+            server: bounded(server),
+            tool: bounded(tool),
+            arguments: None,
+            reply: Some(bounded(reply)),
+            output: output.map(crate::tool::ToolFields::of),
+            phase: ToolCallPhase::Completed,
+            correlation: crate::Correlation::current(),
+            unix_nanos: now_unix_nanos(),
+        }
+    }
+
+    /// Attach the context of the MCP request this call belongs to.
+    #[must_use]
+    pub fn correlated(mut self, correlation: crate::Correlation) -> Self {
+        self.correlation = correlation;
+        self
+    }
+
+    pub(crate) fn phase(&self) -> ToolCallPhase {
+        self.phase
+    }
+
+    pub(crate) fn correlation(&self) -> &crate::Correlation {
+        &self.correlation
+    }
+
+    pub(crate) fn unix_nanos(&self) -> u128 {
+        self.unix_nanos
+    }
+
+    pub(crate) fn attributes(&self) -> Vec<(&'static str, AnyValue)> {
+        let mut pairs: Vec<(&'static str, AnyValue)> = vec![
+            (crate::tool::SERVER, self.server.clone().into()),
+            (crate::tool::NAME, self.tool.clone().into()),
+        ];
+        if let Some(arguments) = &self.arguments {
+            pairs.push((crate::tool::ARGUMENTS, arguments.attribute()));
+            if let Some(omitted) = arguments.omitted() {
+                pairs.push((crate::tool::ARGUMENTS_OMITTED, omitted.into()));
+            }
+        }
+        if let Some(reply) = &self.reply {
+            pairs.push(("strands.box.mcp.tool.reply", reply.clone().into()));
+        }
+        if let Some(output) = &self.output {
+            pairs.push((crate::tool::OUTPUT, output.attribute()));
+            if let Some(omitted) = output.omitted() {
+                pairs.push((crate::tool::OUTPUT_OMITTED, omitted.into()));
+            }
+        }
+        pairs
+    }
+}
+
 /// One policy that determined an effective decision.
 #[derive(Debug, Clone)]
 pub struct DeterminingPolicy {
@@ -388,6 +509,12 @@ pub struct DecisionRecord {
     cause: DecisionCause,
     determining: Vec<DeterminingPolicy>,
     subject: Option<Subject>,
+    /// Whether Box applied this verdict; `false` for a denial log-only mode let through.
+    enforced: bool,
+    /// Whether this is the run's first denial that was not enforced.
+    first_flip: bool,
+    /// Each rule that would have denied the action in log-only mode, across all its legs and gates.
+    would_deny: Vec<String>,
     unix_nanos: u128,
 }
 
@@ -441,6 +568,58 @@ impl DecisionRecord {
         );
         self.cause = cause;
         self
+    }
+
+    /// State that Box did not apply this denial: log-only mode let the action go ahead.
+    ///
+    /// Only a denial can go unenforced, so a permit is left as it is, and a debug build asserts.
+    #[must_use]
+    pub fn not_enforced(mut self) -> Self {
+        debug_assert!(!self.permitted, "only a denial can go unenforced");
+        if !self.permitted {
+            self.enforced = false;
+        }
+        self
+    }
+
+    /// Mark this unenforced denial as the run's first, after which the run can drift from what
+    /// enforcing would have done.
+    ///
+    /// Only an unenforced denial can be a flip, so an enforced record is left as it is, and a debug
+    /// build asserts.
+    #[must_use]
+    pub fn first_flip(mut self) -> Self {
+        debug_assert!(!self.enforced, "only an unenforced denial can be a flip");
+        if !self.enforced {
+            self.first_flip = true;
+        }
+        self
+    }
+
+    /// Whether Box applied this verdict.
+    #[must_use]
+    pub fn enforced(&self) -> bool {
+        self.enforced
+    }
+
+    /// Whether this is the run's first denial that was not enforced.
+    #[must_use]
+    pub fn is_first_flip(&self) -> bool {
+        self.first_flip
+    }
+
+    /// Name each rule that would have denied the action in log-only mode, one per leg or gate it
+    /// let through, in the order they were decided.
+    #[must_use]
+    pub fn with_would_deny(mut self, rules: impl IntoIterator<Item = String>) -> Self {
+        self.would_deny = rules.into_iter().collect();
+        self
+    }
+
+    /// Each rule that would have denied the action in log-only mode.
+    #[must_use]
+    pub fn would_deny(&self) -> &[String] {
+        &self.would_deny
     }
 
     /// Name every policy that determined this decision. The first one governs, so it supplies
@@ -535,6 +714,16 @@ impl DecisionRecord {
         if let Some(reason) = self.reason() {
             pairs.push(("strands.box.policy.reason", reason.to_string().into()));
         }
+        // Only a denial log-only mode let through says so; an applied verdict carries neither.
+        if !self.enforced {
+            pairs.push(("strands.box.policy.enforced", AnyValue::Boolean(false)));
+        }
+        if self.first_flip {
+            pairs.push(("strands.box.policy.first_flip", AnyValue::Boolean(true)));
+        }
+        if !self.would_deny.is_empty() {
+            pairs.push((WOULD_DENY_IDS, text_list(self.would_deny.iter().cloned())));
+        }
 
         // The governing rule, under this product's own namespace.
         let governing = self.governing();
@@ -618,6 +807,9 @@ impl DecisionRecord {
             },
             determining: Vec::new(),
             subject: None,
+            enforced: true,
+            first_flip: false,
+            would_deny: Vec::new(),
             unix_nanos: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_nanos()),
@@ -627,6 +819,8 @@ impl DecisionRecord {
 
 /// The identifiers of every policy that determined one decision.
 const DETERMINING_IDS: &str = "strands.box.policy.determining.ids";
+/// Each rule that would have denied an action log-only mode let through.
+const WOULD_DENY_IDS: &str = "strands.box.policy.would_deny.ids";
 
 /// The rule that decided, by the identifier the operator authored.
 const RULE: &str = "strands.box.policy.rule";
@@ -699,6 +893,8 @@ pub enum ControlOperation {
     DiscoveryComplete,
     /// This run took the box.
     BoxStarted,
+    /// The box finished its setup and launched the workload.
+    WorkloadStarted,
     /// This run is giving the box up.
     BoxStopped,
     /// The box read one secret of a configuration entry through a declared secret source.
@@ -715,6 +911,7 @@ impl ControlOperation {
             Self::SchemaInstalled => "schema_installed",
             Self::DiscoveryComplete => "discovery_complete",
             Self::BoxStarted => "box_started",
+            Self::WorkloadStarted => "workload_started",
             Self::BoxStopped => "box_stopped",
             Self::SecretFetched => "secret_fetched",
         }
@@ -773,8 +970,15 @@ fn reportable(argument: &str) -> String {
     REDACTED.to_string()
 }
 
+/// The wall-clock reading a record carries, or zero when the clock is before the epoch.
+fn now_unix_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos())
+}
+
 /// `text` bounded to [`MAXIMUM_ATTRIBUTE_BYTES`], cut on a character boundary.
-fn bounded(text: &str) -> String {
+pub(crate) fn bounded(text: &str) -> String {
     if text.len() <= MAXIMUM_ATTRIBUTE_BYTES {
         return text.to_string();
     }
@@ -795,6 +999,10 @@ pub struct ControlRecord {
     refusal: Option<String>,
     detail: Option<String>,
     unix_nanos: u128,
+    /// How the installed policy's verdicts apply, on a `policy_installed` record.
+    enforcement: Option<&'static str>,
+    /// The digest of each installed policy source, on a `policy_installed` record.
+    digest: Option<String>,
 }
 
 impl ControlRecord {
@@ -822,6 +1030,20 @@ impl ControlRecord {
         self
     }
 
+    /// State how the installed policy's verdicts apply: `enforce` or `log_only`.
+    #[must_use]
+    pub fn enforcing(mut self, enforcement: &'static str) -> Self {
+        self.enforcement = Some(enforcement);
+        self
+    }
+
+    /// State the digest of each policy source the subject names, which is bounded here.
+    #[must_use]
+    pub fn digested(mut self, digest: &str) -> Self {
+        self.digest = Some(bounded(digest));
+        self
+    }
+
     /// The signal this record arrives on. Every control-plane record shares one.
     #[must_use]
     pub(crate) fn signal(&self) -> Signal {
@@ -845,6 +1067,12 @@ impl ControlRecord {
         }
         if let Some(detail) = &self.detail {
             pairs.push(("strands.box.control.detail", detail.clone()));
+        }
+        if let Some(enforcement) = self.enforcement {
+            pairs.push(("strands.box.control.enforcement", enforcement.to_string()));
+        }
+        if let Some(digest) = &self.digest {
+            pairs.push(("strands.box.control.digest", digest.clone()));
         }
         pairs
     }
@@ -872,6 +1100,8 @@ impl ControlRecord {
             subject,
             refusal,
             detail,
+            enforcement: None,
+            digest: None,
             unix_nanos: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_nanos()),
@@ -882,6 +1112,112 @@ impl ControlRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Only a denial Box did not apply says so**, and only the run's first says it is the first
+    /// flip; an applied verdict carries neither attribute.
+    #[test]
+    fn an_unenforced_denial_states_it_and_an_applied_verdict_does_not() {
+        let keys = |record: &DecisionRecord| -> Vec<(&'static str, String)> {
+            record
+                .attributes()
+                .into_iter()
+                .filter(|(key, _)| key.ends_with(".enforced") || key.ends_with(".first_flip"))
+                .map(|(key, value)| (key, format!("{value:?}")))
+                .collect()
+        };
+        let applied = DecisionRecord::deny("Box::Action::\"fs:read\"", "/w/a", "r", "no permit");
+        assert!(keys(&applied).is_empty());
+        assert!(
+            keys(&DecisionRecord::permit(
+                "Box::Action::\"fs:read\"",
+                "/w/a",
+                "r"
+            ))
+            .is_empty()
+        );
+
+        let flip = applied.clone().not_enforced().first_flip();
+        assert!(!flip.enforced() && flip.is_first_flip());
+        assert_eq!(
+            keys(&flip),
+            [
+                ("strands.box.policy.enforced", "Boolean(false)".to_string()),
+                ("strands.box.policy.first_flip", "Boolean(true)".to_string()),
+            ]
+        );
+        assert_eq!(keys(&applied.not_enforced()).len(), 1);
+    }
+
+    /// Every rule that would have denied the action is listed, in order, and a record that names
+    /// none carries no such key.
+    #[test]
+    fn an_unenforced_denial_lists_every_rule_that_would_have_denied_it() {
+        let record = DecisionRecord::deny("Box::Action::\"fs:move\"", "/w/b", "r", "forbid")
+            .not_enforced()
+            .with_would_deny(["no-read-a".to_string(), "no-move-onto-b".to_string()]);
+        assert_eq!(record.would_deny(), ["no-read-a", "no-move-onto-b"]);
+        let listed = record
+            .attributes()
+            .into_iter()
+            .find(|(key, _)| *key == "strands.box.policy.would_deny.ids")
+            .map(|(_, value)| format!("{value:?}"))
+            .expect("the list is written");
+        assert!(
+            listed.contains("no-read-a") && listed.contains("no-move-onto-b"),
+            "{listed}"
+        );
+        assert!(
+            DecisionRecord::permit("Box::Action::\"fs:read\"", "/w/a", "r")
+                .attributes()
+                .iter()
+                .all(|(key, _)| *key != "strands.box.policy.would_deny.ids")
+        );
+    }
+
+    /// The `policy_installed` record states how the policy's verdicts apply.
+    #[test]
+    fn a_policy_installed_record_states_its_mode() {
+        let record = ControlRecord::completed(ControlOperation::PolicyInstalled, "policy.dw")
+            .enforcing("log_only");
+        assert!(
+            record
+                .attributes()
+                .contains(&("strands.box.control.enforcement", "log_only".to_string()))
+        );
+    }
+
+    /// The `policy_installed` record states the digest it was given, bounded, and a record given
+    /// none carries no digest key.
+    #[test]
+    fn a_policy_installed_record_states_its_digest() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let record = ControlRecord::completed(ControlOperation::PolicyInstalled, "policy.dw")
+            .digested(&digest);
+        assert!(
+            record
+                .attributes()
+                .contains(&("strands.box.control.digest", digest.clone()))
+        );
+        let many = vec![digest.as_str(); 64].join(", ");
+        let cut = ControlRecord::completed(ControlOperation::PolicyInstalled, "policy.dw")
+            .digested(&many)
+            .attributes()
+            .into_iter()
+            .find(|(key, _)| *key == "strands.box.control.digest")
+            .map(|(_, value)| value)
+            .expect("the digest is written");
+        assert!(
+            cut.len() <= MAXIMUM_ATTRIBUTE_BYTES && cut.ends_with(TRUNCATED),
+            "a long digest list is bounded and says so: {} bytes",
+            cut.len()
+        );
+        assert!(
+            ControlRecord::completed(ControlOperation::PolicyInstalled, "<no authored policy>")
+                .attributes()
+                .iter()
+                .all(|(key, _)| *key != "strands.box.control.digest")
+        );
+    }
 
     #[test]
     fn unmatched_mcp_routes_bound_and_redact_arguments_at_construction() {
@@ -1045,6 +1381,7 @@ mod tests {
                 ControlOperation::SchemaInstalled,
                 ControlOperation::DiscoveryComplete,
                 ControlOperation::BoxStarted,
+                ControlOperation::WorkloadStarted,
                 ControlOperation::BoxStopped,
                 ControlOperation::SecretFetched,
             ]
@@ -1055,6 +1392,7 @@ mod tests {
                 "schema_installed",
                 "discovery_complete",
                 "box_started",
+                "workload_started",
                 "box_stopped",
                 "secret_fetched",
             ]
@@ -1077,26 +1415,25 @@ mod tests {
         }
     }
 
-    /// **The default set is EVERY signal**, so a target that names no `include` also receives the
-    /// harness's own spans, logs and metrics.
+    /// **The default set is EVERY signal but `mcp_tool_calls`**, so a target that names no `include`
+    /// also receives the harness's own spans, logs and metrics, and never a tool call's values.
     ///
     /// Named signal by signal rather than by length, because a count passes on a set that holds the
-    /// wrong six. The three relayed signals were opt-in until 2026-09-25: a box that declared
-    /// nothing recorded its own decisions and dropped everything the harness exported, which reads
-    /// as a broken harness rather than as a narrowed target.
+    /// wrong members.
     #[test]
-    fn the_default_set_is_every_signal() {
+    fn the_default_set_is_every_signal_but_tool_calls() {
         let default = Signal::default_signals();
         for signal in Signal::EVERY {
-            assert!(
+            assert_eq!(
                 default.contains(&signal),
-                "{} must reach a target that names no include",
+                signal != Signal::McpToolCalls,
+                "{} must reach a target that names no include unless it is mcp_tool_calls",
                 signal.as_str()
             );
         }
         assert_eq!(
             default.len(),
-            Signal::EVERY.len(),
+            Signal::EVERY.len() - 1,
             "the default set names no signal twice"
         );
 
@@ -1109,8 +1446,45 @@ mod tests {
             Signal::PolicyDenied,
             Signal::PolicyPermitted,
             Signal::ControlPlane,
+            Signal::McpToolCalls,
         ] {
             assert!(!own.is_relayed(), "{} is the box's own", own.as_str());
+        }
+    }
+
+    /// Every tool-call value is bounded at construction, so one long argument or answer stays one
+    /// bounded attribute.
+    #[test]
+    fn every_tool_call_value_is_bounded_at_construction() {
+        let long = "x".repeat(MAXIMUM_ATTRIBUTE_BYTES * 3);
+        let value = serde_json::json!({ "field": long });
+        let texts = |value: &AnyValue| -> Vec<String> {
+            match value {
+                AnyValue::String(text) => vec![text.as_str().to_string()],
+                AnyValue::Map(map) => map
+                    .values()
+                    .filter_map(|value| match value {
+                        AnyValue::String(text) => Some(text.as_str().to_string()),
+                        _ => None,
+                    })
+                    .collect(),
+                other => panic!("an unexpected value: {other:?}"),
+            }
+        };
+        for record in [
+            McpToolCall::called(&long, &long, &value),
+            McpToolCall::completed(&long, &long, &long, Some(&value)),
+        ] {
+            for (key, value) in record.attributes() {
+                for text in texts(&value) {
+                    assert!(
+                        text.len() <= MAXIMUM_ATTRIBUTE_BYTES,
+                        "{key} is {} bytes",
+                        text.len()
+                    );
+                    assert!(text.ends_with(TRUNCATED), "{key} says it was cut");
+                }
+            }
         }
     }
 
@@ -1314,9 +1688,6 @@ mod tests {
     /// **Each lane states its subject under the standard names.** A destination comes from the
     /// enforcement point that holds it apart; an `fs:*` resource is already the path.
     /// A LITERAL argument is reported whatever its shape, and an expanded one still meets the rule.
-    ///
-    /// This is what recovered `setopt pipefail`, `cat allowed.txt`, and the closing `]]` from a
-    /// record that had redacted all three. The measurement is in `crates/telemetry/AGENTS.md`.
     #[test]
     fn a_literal_argument_is_reported_and_an_expanded_one_is_judged() {
         let args = vec![

@@ -310,6 +310,25 @@ Direct content and write checks still apply, except that a root process can dele
 They do not provide filename or activity confidentiality through this service.
 The [configuration reference](../user/config.md#file-watching) gives the option and its startup disclosure.
 
+### Mach services on macOS
+
+A tool or local MCP server's profile allows no Mach registration and no lookup beyond the services
+Box adds itself. A `[tool.<name>.mach]` or `[mcp.<name>.mach]` table adds one
+`(allow mach-register ...)` or `(allow mach-lookup ...)` rule per entry, with a `global-name`
+filter for an exact name or a `global-name-prefix` filter for an entry ending in `*`. It changes no
+filesystem, network, or other service rule, and the agent's profile never carries one.
+
+The grant is per process because a service name is a channel out of the sandbox: a lookup reaches
+whoever registered the name, inside the box or not, and policy does not judge the messages. A
+register reaches the operator's whole bootstrap namespace. A process holding a prefix grant can take
+every name under it before a host program does, and so stop that program starting while the box
+runs; launchd limits how many names one process holds, not which ones. The
+containment crate validates each name when the grant is built and again when the trampoline loads
+the config. It refuses a bare `*`, a prefix of fewer than two segments, any character outside
+`[A-Za-z0-9._-]`, and any entry that could match a `com.apple.` name, in any letter case. Apple's
+services reach the clipboard, the keychain, and app launch. Linux ignores the table.
+The [configuration reference](../user/config.md#mach-services) gives the table and its startup disclosure.
+
 ### Linux root sandbox launches
 
 Linux accepts sandbox directory write grants from root and non-root launchers.
@@ -337,6 +356,76 @@ Those checks govern the requested operation, not later actions by a separate pro
 
 macOS also retains root file creation inside granted directories.
 Seatbelt path denials govern the sandboxed process's own access.
+
+### Linux incoming mounts
+
+Box launches build a private filesystem view except at explicitly selected
+`filesystem.receive_mounts` directories. At those directories, Box establishes a one-way receiving
+connection before the process starts. Linux propagates later mounts directly; no background watcher,
+copy of file contents, or Runtime readiness handshake is involved. See
+[the configuration reference](../user/config.md#incoming-mount-declarations) for the permission contract.
+
+The Linux mount planner receives each selected storage directory through `ContainmentConfig`. Each directory must already be a dedicated mount point with an upstream
+connection. This implementation pins and verifies each selected mount by its own mount ID.
+A shared parent alone cannot satisfy that check. This is a planner requirement, not a Linux
+limitation on receiving mounts beneath an ordinary directory. The internal planner requires
+covering writable and executable grants and rejects intersecting protected paths; these checks
+do not replace Core's per-process permission checks.
+
+During setup, this path keeps sources attached, binds the selected subtrees into the sandbox,
+and makes unrelated mounts private. A bind makes the same filesystem visible at another path;
+it does not copy file contents. Source identity and child-mount checks reject a changed source
+or an incomplete bind. An unbindable child, which Linux omits from recursive binds, causes
+startup refusal. A source that changes during setup can require a startup retry. Checks after
+the root switch verify that each selected directory remains connected and unrelated paths do not.
+
+Setup preserves existing source restrictions within selected storage. Ordinary parent and
+sibling grants must still provide their requested permissions; Box refuses startup if they
+cannot. Shared mount-table parsing and descriptor-based mount identity checks support both
+ordinary grants and selected storage.
+
+Future mounts retain the trusted publisher's
+options and contents: Box does not add read-only, `noexec`, `nosuid`, or `nodev` restrictions to
+those arrivals. These options respectively block writes, executable file mappings, privilege
+gains through executable file attributes, and device-node use. Core's per-process checks
+are described below. Omitting the selection leaves ordinary launches unchanged.
+
+### Core validation of incoming mount selections
+
+Core checks the directories in one process's `filesystem.receive_mounts`
+selection. It runs during run-wide judgment and again when translating an agent, configured tool,
+or local MCP server's launch. The agent must grant the whole directory read, write, and execute
+access. A tool or local MCP server must grant read and write access; its existing execution rules
+already cover those grants. A covering parent grant is sufficient. Child and exact-file grants are not.
+Provider read-only or execution restrictions do not reduce these configuration requirements.
+
+The checker rejects overlapping selections and any intersection with a denied path, a write-protected
+path, Box's state directory, or loaded authority sources. Restrictions on absent descendants also
+cause rejection. Existing configured-command and installed-program protections still run. The
+native filesystem policy cannot be combined with a nonempty selection. No mount feature flag is
+required on Linux. macOS rejects declarations through its existing configuration checks.
+
+Each selected directory stays open while the checker compares permissions and protected paths.
+Coverage and identity comparisons follow parent directories from this open object, rather than
+reopening the selected pathname. Path comparisons also preserve restrictions on future descendants.
+These checks visit permission paths and their ancestors; they do not list all storage contents.
+Existing command-alias scans retain their separate behavior.
+
+The translated boundary passes each already-open directory to
+`ContainmentConfig::receive_mounts_from`. This method records its canonical path and mandatory object
+identity separately from access grants. Core retains the open object through launch; the serialized
+configuration cannot silently adopt another directory at the same pathname. The existing opened
+configuration file and digest bind the handoff to the bytes Core prepared.
+
+The trampoline loads the configuration and checks each identity again. The Linux planner checks
+the selected directory against the lowered grants, then captures the corresponding mount in its
+current namespace. It retains the existing mount-ID and connection checks before and after setup.
+The setup process releases its pins through the existing cleanup before workload execution; the
+workload gains no source descriptor. Core retains its own approved objects through launch. A failed
+check prevents that process from running.
+
+The startup disclosure names each selected path and its whole-directory permission contract.
+On-demand local MCP servers are disclosed before the agent starts and again when the server starts.
 
 ### Linux filesystem metadata
 
@@ -647,6 +736,10 @@ under the home. On macOS, it has the following access:
   runtime needs these to list network interfaces. Neither is outbound network access. The account
   lookup the same runtime needs is granted to the agent too. See [startup runtime
   services](decisions.md#a-leaf-reaches-the-host-startup-runtime-services).
+- It can read the macOS version and memory size, which Chromium reads at startup. [How the profile
+  for a tool or local MCP server differs](macos-enforcement.md#how-a-leaf-boxs-profile-differs)
+  states what that reaches. Chromium's Mach names come from the tool's
+  [`mach` table](#mach-services-on-macos), not from this grant.
 
 That's also why a `[tool.<name>.filesystem]` table holds six lists: `read`, `write`, `read_file`,
 `write_file`, `list`, and `deny`. Box refuses `exec` and `metadata` there, because the tool's
@@ -730,6 +823,74 @@ a harness does need part of that wider reach to start, moving it to the agent ne
 entry: what the harness needs, what else the grant allows, and which tests pin the rest of the
 boundary.
 
+<a id="process-and-memory-limits"></a>
+## Process and memory limits on Linux
+
+`[limits]` `processes`, `memory`, and `cpu` cap how much the box's workload uses, where every other part of
+containment limits what it reaches. Box creates one cgroup v2 for the box before anything contained
+starts, and every contained launch joins it: the agent, each tool, and each local MCP server. The
+trampoline's launch joins in the child, before `exec`, so the program's first instruction already
+runs inside the cap. Linux checks `pids.max` when a process is created, not when one moves in, so
+the child then reads `pids.current`, which counts it, and fails the spawn with `EAGAIN` when that is
+above `pids.max`. Of launches that race for the last free slot, at most one sees a count within
+the cap, and all of them can be refused. A refused child stays a member until it exits, so the cgroup can hold one process over its cap
+for each launch being refused; the workload's own starts meet the kernel's check. Creating the child
+directly in the cgroup, with `clone3` and `CLONE_INTO_CGROUP`, would close that window, at the cost
+of a launcher Box writes itself instead of the standard library's. Descendants land in the same cgroup, and the workload can't move itself out
+through the kernel or a service manager: in a box with a cap, Box refuses a `write` grant on
+`/sys/fs/cgroup`, and any grant on the user's runtime directory `/run/user/<uid>`, where the user's
+service manager and the sockets it starts programs behind live, which would start a process outside
+the box's cgroup. For a box run as root it also refuses the system manager's sockets. A read-only
+grant is enough to connect to a socket, so these refusals cover every grant except a deny and the
+directory's own entry. A sandbox can't mount a cgroup file system. A grant on another daemon's socket,
+such as Docker's, is outside this check: that daemon starts what it is asked to outside the cap.
+
+| Kernel setting | Set from | What it does |
+|---|---|---|
+| `pids.max` | `processes` | At the cap, the next process or thread start fails, and Box refuses a launch. Nothing is killed. |
+| `memory.max` | `memory` | At the cap, the kernel ends the workload. |
+| `memory.swap.max = 0` | Box | The workload can't pass the cap through swap. |
+| `memory.oom.group = 1` | Box | The kernel ends the whole workload together, not one process it picks. |
+| `memory.high` | `memory_soft` of `memory`; `max` when unset or `"100%"` | Above it, the kernel slows the workload to reclaim memory before the cap. |
+| `cpu.max` | `cpu` | The workload's processes together get that much CPU time per 100 ms period; at the cap they pause. |
+
+The trusted process stays outside the cgroup, so a workload at its cap can't stop the process that
+decides policy and reports what happened. After the workload ends, Box reads the cgroup's events and
+says which cap it reached, then removes the cgroup. The trusted process holds Strands Shell and
+Monty, so these caps don't bound them. See [Strands Shell and Monty](#strands-shell-and-monty).
+
+Box creates the cgroup as `strands-box-<pid>` directly under the `user@<uid>.service` cgroup that
+systemd delegates to the user, and it requires its own process to sit below that cgroup. Writing a
+process into a cgroup needs write access to the common ancestor of where it is and where it goes,
+so a session outside the delegated subtree can't use it itself. An SSH login starts the box in a
+login session there, so before anything contained starts, the trusted process asks the user's systemd, once,
+over the user bus at `/run/user/<uid>/bus`, to move it into a delegated transient scope, and it
+writes no cap until it reads that placement back from `/proc/self/cgroup`. It derives the bus path
+from its own user id, never from an inherited variable. The workload never reaches that bus: with a
+cap set, the box refuses a grant on `/run/user/<uid>` (B0102), and the composed environment names no
+bus. Box moves only out of a login session: started anywhere else outside the delegated subtree,
+such as from a system service, whose network, device, and I/O controls a moved box would leave, it
+refuses and names `systemd-run --user --scope`. When a cap is set and none of this holds, including a host with no user manager to ask, the box
+refuses to start, because a cap the operator wrote and the host silently dropped would protect
+nothing. A container usually mounts the cgroup file system read-only and refuses too; its platform
+caps it instead.
+
+Because the leaf sits directly under `user@<uid>.service`, the workload leaves every cgroup between
+the box's own process and that service, and, for a box the user's systemd moved, the cgroups it
+started in. The scope systemd started for it holds only the trusted process, so its limits, which
+are systemd's defaults for a new unit, don't count. A limit set there, such as a launcher scope's `MemoryMax=` or
+`TasksMax=`, would stop counting the workload. So for each of `memory.max`, `memory.high`,
+`memory.swap.max`, `pids.max`, and `cpu.max` that one of those cgroups sets, the box either keeps
+the limit or refuses to start, and the startup note names it. When the box's own cap is at or below
+the launcher's, the workload is bounded by its own cap, and no longer shares one budget with the
+launcher's other processes. When the box sets no cap for that resource, the leaf carries the
+tightest launcher value over as is. When the box's cap is larger, or the leaf can't carry the value
+over because `user@<uid>.service` doesn't delegate the controller, the box refuses with B0124.
+systemd gives every scope a default `TasksMax`, so carrying the process limit over is the common
+case for a box that caps only memory or CPU. Limits on `user@<uid>.service` and above still bound the leaf.
+
+macOS can't cap a whole process tree, so it refuses all three keys.
+
 ## What's outside operating system enforcement
 
 ### Strands Shell and Monty
@@ -765,7 +926,7 @@ is outside Box's reach, so decide whether to trust it with what that call expose
 ## Residual risk
 
 A box limits process access but cannot remove every risk. Allowed writes change real files. Box sets
-no resource limits. Tools and local MCP servers have additional access that produces no policy
+no resource limits unless `[limits]` sets `processes`, `memory`, or `cpu`, and then only on Linux. Tools and local MCP servers have additional access that produces no policy
 decisions. [Limits of Box's protection](limitations.md) lists each risk and the decision that
 accepts it.
 

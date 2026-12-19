@@ -13,9 +13,10 @@ The public API describes one complete request and applies it once:
 
 | Item | Role |
 |------|------|
-| `ContainmentConfig` | Complete validated request: path grants, network, process reach modes, and an explicit backend override. Fields are private, and the type *is* the wire format — it serializes itself, and each field that holds an invariant validates itself on load. |
+| `ContainmentConfig` | Complete validated request: path grants, selected incoming mount sources, network, process reach modes, and an explicit backend override. Fields are private, and the type *is* the wire format — it serializes itself, and each field that holds an invariant validates itself on load. |
 | `ContainmentConfig::allow` | Grant one `Operation` at one `Scope` on one path. A path needing read and write takes two calls. |
 | `ContainmentConfig::prepare_filesystem_path` / `allow_prepared` | Resolve a path's identity once, inspect it, then consume that same identity in a grant — the TOCTOU-free route for a path the caller must also use for something else. |
+| `ContainmentConfig::receive_mounts_from` | Select an already-opened directory for incoming Linux mounts. Retain its approved identity without adding access grants. Other platforms refuse this builder. |
 | `PreparedFilesystemPath` | Opaque existing path identity prepared once by containment. Callers read its canonical path and its kind, then consume it in a grant. |
 | `Operation`, `Scope` | The grant vocabulary: `Exec`/`Read`/`Write`/`Connect`/`Metadata` by `File`/`Dir`/`Root`. |
 | `Network`, and the signal, process-info, IPC and backend-override enums | Typed arguments for `ContainmentConfig` builders. |
@@ -81,14 +82,44 @@ the process or returns a `ContainmentError`. Treat every error as incomplete
 containment — terminate the process, do not execute the workload, and do not
 reuse the process.
 
+### Receive incoming Linux mounts from approved directories
+
+`ContainmentConfig::receive_mounts_from(path, &directory)` selects where the Linux sandbox
+receives filesystems mounted later. The caller must first approve the open `File` for that
+directory and supply its canonical absolute path. The builder retains a duplicate handle
+and refuses a path that no longer names that object. It adds no read, write, or execute grants.
+
+For example, after policy checks approve `approved_directory` and its canonical
+`approved_path`, add the selection to the process's existing configuration:
+
+```rust,ignore
+let config = config.receive_mounts_from(&approved_path, &approved_directory)?;
+```
+
+The directory must already be a dedicated mount point with an upstream connection.
+Its grants must cover the whole directory with read, write, and executable access; a covering
+parent grant is sufficient. Existing broad execution for tool processes can provide the
+execution coverage. Intersecting refusals and protected paths prevent setup.
+The backend preserves source restrictions and validates the connection before workload code runs.
+Future mounts retain the trusted publisher's options and contents; Box does not add restrictions
+to each arrival. See [the mount design](../../team/designs/0009-storage-mounts.md) for the supported
+source arrangement and the publisher's responsibilities.
+
+The selection and its required object identity travel in the configuration's `receiving_mounts`
+field. Loading rejects missing identities and changed directories. Keep the originating handles
+alive until the receiving process loads the configuration. The backend closes its source pins
+after verifying the completed mount view, before workload execution. No source descriptor or new
+readiness protocol is added to the trampoline interface. An omitted or empty selection keeps
+ordinary private-mount behavior. Other platforms reject nonempty selections.
+
 ### Grants describe access, not callers
 
 A grant is a path, one `Operation`, and one `Scope` — nothing about who asked for
 it. Backends render a grant by its cell, so the same `allow` call serves a
 composition layer and an ordinary caller alike, and no caller can obtain a
-widening it could not also write as a plain grant. This is also why there is one
-`apply` rather than one entry point per backend: a request that describes only
-access has nothing backend-specific left to dispatch on.
+widening it could not also write as a plain grant. Incoming mount selections are separate
+from these access grants. The single `apply` entry point selects the platform backend and
+refuses capabilities that the backend cannot support.
 
 **Nine cells are legal and six are refused by the vocabulary itself**, so no
 backend ever sees a pair it cannot render. `Exec` at `Dir` or `Root` is refused
@@ -118,6 +149,12 @@ from past events, as well as the host-wide event count and each volume's history
 A root process can also delete any volume's event history. The caller must disclose that cost
 when selecting it. Apart from that deletion, filesystem and other service rules do not change.
 Linux ignores this setting.
+
+`ContainmentConfig::allow_mach_register` and `ContainmentConfig::allow_mach_lookup` permit one
+macOS Mach service name, or every name under a prefix written with a trailing `*`. Each refuses a
+bare `*`, an interior `*`, a prefix of fewer than two segments, any character outside
+`[A-Za-z0-9._-]`, and any name or prefix that could match a `com.apple.` service. Loading a config
+from JSON applies the same refusals. Linux ignores both settings.
 
 The macOS backend always applies
 [`src/backend/macos/seatbelt-agent.sb`](src/backend/macos/seatbelt-agent.sb). The file is
@@ -199,7 +236,8 @@ Four properties of that block:
   harness that waits for the child to stop waits out its own timeout. A child
   inherits the profile, so the signal reaches no authority the sender lacks.
   Every other target stays refused, the box's own trusted process included.
-  `CN-I-03` proves both arms. On Linux the PID namespace already permits it.
+  `CN-I-03` proves both arms. For Linux, see
+  [system calls](../../docs/design/linux-enforcement.md#system-calls-and-executable-memory).
 - **The crate recognizes an execute grant by its shape, not by the role the
   caller assigns it.** An alias is
   simply a second execute-only file, so the profile needs no `{{EXECUTABLE_PATH}}`
@@ -283,18 +321,31 @@ trampoline image:
 
 ```text
 strands-box-contain-trampoline --config <file> --config-sha256 <64-lowercase-hex> \
-  (--target-env-json <json> | --target-env-fd <fd>) [--setup-status-fd <fd>] [--relay-control-fd <fd>] \
-  -- <command> [args...]
+  (--target-env-fd <fd> | --target-env-json <json-object>) \
+  [--setup-status-fd <fd>] [--relay-control-fd <fd>] -- <command> [args...]
 ```
 
-The first three flags are required, and each may appear only once.
+`--config`, `--config-sha256`, and exactly one of the two target-environment
+flags are required, and each may appear only once.
 `--setup-status-fd` and `--relay-control-fd` are optional. `--setup-status-fd`
 names an inherited descriptor for compact pre-exec failure reporting, and must
 not be `0`, `1`, or `2`. `--relay-control-fd` carries the workload's egress
 listener back to the box, and is Linux-only.
 
+The target environment is one JSON object of names and values.
+`--target-env-fd` names an inherited descriptor, which must not be `0`, `1`, or `2`.
+The trampoline reads the object from it up to the end of the stream and closes it.
+It does so before it closes inherited descriptors, waits for the launch gate, or applies
+containment. The writer must end the stream, and a seekable file must be at the
+position of the object. A descriptor that cannot be read, or that holds text that is not
+UTF-8, reports failure byte `4` and exit code `2` before apply.
+`--target-env-json` gives the object as one argument, which the process list shows.
+Use it only for values that are not private, such as a test fixture. Box passes the
+descriptor: [the trampoline](../../docs/design/binaries.md#trampoline---strands-box-contain-trampoline)
+gives the reason.
+
 Byte `128` reports completed preparation.
-Failure bytes `1` through `5` report configuration read, configuration validation, apply, environment decode, or executable launch failure.
+Failure bytes `1` through `5` report configuration read, configuration validation, apply, environment read or decode, or executable launch failure.
 The trampoline writes `128` after apply, environment decode, and working-directory selection, immediately before its executable launch attempt.
 A launch failure can therefore produce `128, 5`. The supervisor requires both completion markers on Linux, waits for channel closure, and lets a failure byte override completion.
 Channel closure without all required markers is a protocol failure. A successful executable launch closes the workload's descriptor through `FD_CLOEXEC`.
@@ -347,7 +398,7 @@ status. Pre-exec failures use these exit codes:
 
 | Code | Meaning |
 |------|---------|
-| `2` | Invocation, config loading, or platform support validation failed before apply. An unsupported platform refused fail-closed reports this code. |
+| `2` | Invocation, config loading, target-environment read, or platform support validation failed before apply. An unsupported platform refused fail-closed reports this code. |
 | `3` | Containment validation or kernel apply failed. |
 | `4` | Containment succeeded and target execution failed. |
 

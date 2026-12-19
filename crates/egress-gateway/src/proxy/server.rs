@@ -17,14 +17,15 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Sleep;
 use tokio_rustls::TlsAcceptor;
 
-use crate::audit::RequestId;
+use crate::audit::{Decision as AuditDecision, RequestId};
 use crate::client::http::{ResponseCompletion, ResponseProgress, ResponseState};
 use crate::error::{ProxyError, Result};
 use crate::intercept::mitm::body::ResponseBody;
-use crate::intercept::mitm::connect::{self, ConnectRequest};
+use crate::intercept::mitm::connect::{self, ConnectRequest, Invited, Uninvited};
 use crate::intercept::mitm::l7::{self, WorkloadResponse};
-use crate::intercept::mitm::listener::open_governed_upstream;
+use crate::intercept::mitm::listener::{emit_connect_decision, open_governed_upstream};
 use crate::intercept::mitm::{BackendDial, SharedState, http1, tls};
+use crate::proxy::websocket::{self, Handshake};
 use crate::transport::socket::{self, Counted, HeadCopy, MAX_HEAD_BYTES, Socket, WriteCount};
 
 /// Serve one connection. `connect_only` refuses plain HTTP, for the AF_UNIX transport.
@@ -71,11 +72,13 @@ async fn first_request(
     completion: &ResponseCompletion,
 ) -> Result<WorkloadResponse> {
     // Read before `read_request` strips this hop-by-hop header.
-    let token = request
+    // A value that is not text reads as empty, which no expected token is, so it counts as
+    // credentials that are not this box's.
+    let presented = request
         .headers()
         .get(PROXY_AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.trim().to_string());
+        .map(|value| value.to_str().map_or("", str::trim));
+    let caller = connect::check_caller(state, presented);
     if request.method() == Method::CONNECT {
         let Some((host, port)) = request
             .uri()
@@ -85,9 +88,13 @@ async fn first_request(
             return Ok(WorkloadResponse::bare(400));
         };
         let connect = ConnectRequest { host, port };
+        let invited = match caller {
+            Ok(invited) => invited,
+            Err(uninvited) => return Ok(challenge(state, &connect, uninvited)),
+        };
         let correlation = RequestId::unique();
         // Open the upstream before the CONNECT ack, so a denial opens no socket.
-        let (upstream, backend) = match admit(state, &connect, token.as_deref(), &correlation) {
+        let (upstream, backend) = match admit(state, &connect, &correlation, None, invited) {
             Ok(opened) => opened,
             Err(refusal) => return Ok(*refusal),
         };
@@ -106,8 +113,22 @@ async fn first_request(
     if connect_only {
         return Ok(WorkloadResponse::bare(400));
     }
+    let invited = match caller {
+        Ok(invited) => invited,
+        Err(uninvited) => {
+            // Answered on the request line alone: a refused caller's body is never read.
+            let Some((host, port, _)) = connect::parse_absolute_target(&request.uri().to_string())
+            else {
+                return Ok(WorkloadResponse::bare(400));
+            };
+            let (connect, _) = connect::plain_destination(&state.config.upgrade_http, host, port);
+            return Ok(challenge(state, &connect, uninvited));
+        }
+    };
 
     // A plain `http://` request: the same decisions, with no TLS and no CONNECT ack.
+    let handshake =
+        (websocket::classify(&request) != Handshake::None).then(|| request.method().clone());
     let max_body = state.config.response_limits.max_body_bytes;
     let Ok(parsed) = http1::read_request(&head, request.into_body(), max_body).await else {
         return Ok(WorkloadResponse::bare(400));
@@ -119,11 +140,15 @@ async fn first_request(
     // A listed host's port 80 is decided and sent as port 443 over TLS, exactly as a CONNECT to it.
     let (connect, upgraded) = connect::plain_destination(&state.config.upgrade_http, host, port);
     let correlation = RequestId::unique().with_headers(&parsed.headers);
-    let (upstream, backend) = match admit(state, &connect, token.as_deref(), &correlation) {
+    let refused = handshake.map(|method| (method, l7::judged_path(&origin_target)));
+    let refused = refused
+        .as_ref()
+        .map(|(method, path)| (method.as_str(), path.as_str()));
+    let (upstream, backend) = match admit(state, &connect, &correlation, refused, invited) {
         Ok(opened) => opened,
         Err(refusal) => return Ok(*refusal),
     };
-    l7::forward_plain(
+    let forwarded = l7::forward_plain(
         upstream,
         backend.as_ref(),
         &connect,
@@ -134,21 +159,68 @@ async fn first_request(
         correlation,
         completion,
     )
-    .await
+    .await;
+    Ok(answered(&connect, backend.as_ref(), forwarded))
 }
 
-/// The token check, then the connect decisions and the pinned upstream socket. The optional
-/// [`BackendDial`] names the backend the upstream leg must present when the destination re-routes.
+/// The forwarded response, or a failure that says why, with the reason and any backend on stderr.
+fn answered(
+    connect: &ConnectRequest,
+    backend: Option<&BackendDial>,
+    forwarded: Result<WorkloadResponse>,
+) -> WorkloadResponse {
+    forwarded.unwrap_or_else(|error| {
+        let via = backend
+            .map(|dial| format!(" (backend {}:{})", dial.host, dial.port))
+            .unwrap_or_default();
+        diagnostics::diag!(
+            B0501,
+            "egress request to {}:{}{via} failed: {error}",
+            connect.host,
+            connect.port
+        );
+        WorkloadResponse::failure(error.http_status(), error.to_string().as_bytes())
+    })
+}
+
+/// The challenge that answers `caller`, with a record on `connect` for a caller that presented
+/// credentials of its own.
+fn challenge(state: &SharedState, connect: &ConnectRequest, caller: Uninvited) -> WorkloadResponse {
+    if let Some(reason) = caller.recorded_reason() {
+        // A fresh id: the record holds no trace field that the refused caller sent.
+        emit_connect_decision(
+            state,
+            connect,
+            AuditDecision::Deny,
+            reason,
+            RequestId::unique(),
+        );
+    }
+    WorkloadResponse::proxy_authentication_required()
+}
+
+/// The connect decisions, then the pinned upstream socket, for a caller that passed the caller
+/// check. The optional [`BackendDial`] names the backend the upstream leg must present when the
+/// destination re-routes.
 fn admit(
     state: &SharedState,
     connect: &ConnectRequest,
-    token: Option<&str>,
     correlation: &RequestId,
+    plain_handshake: Option<(&str, &str)>,
+    invited: Invited,
 ) -> std::result::Result<(TcpStream, Option<BackendDial>), Box<WorkloadResponse>> {
-    if !connect::token_ok(state.config.expected_token.as_deref(), token) {
-        return Err(Box::new(WorkloadResponse::bare(407)));
+    if let Some(request) = plain_handshake {
+        return Err(Box::new(l7::deny(
+            state,
+            connect,
+            request,
+            "websocket: handshake on a plaintext request",
+            correlation.clone(),
+            WorkloadResponse::refusal(403, b"WebSocket requires TLS"),
+        )));
     }
-    open_governed_upstream(state, connect, correlation).map_err(|error| Box::new(error.response()))
+    open_governed_upstream(state, connect, correlation, invited)
+        .map_err(|error| Box::new(error.response()))
 }
 
 /// Terminate the workload's TLS in the tunnel, and serve its request.
@@ -170,12 +242,19 @@ async fn intercept_tls(tunnel: Tunnel, state: &SharedState) -> Result<()> {
         ..
     } = tunnel;
     let completion = ResponseCompletion::default();
-    let completion = &completion;
-    serve(client, completion, |request, head| async move {
+    let (completion, pending) = (&completion, &Cell::new(None));
+    serve(client, completion, |mut request, head| async move {
+        let handshake = websocket::classify(&request)
+            .map(|key| websocket::Upgrade::new(key, hyper::upgrade::on(&mut request)));
         let max_body = state.config.response_limits.max_body_bytes;
-        let parsed = http1::read_request(&head, request.into_body(), max_body).await?;
-        l7::forward_tls(
-            parsed,
+        let parsed = match http1::read_request(&head, request.into_body(), max_body).await {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return Ok(WorkloadResponse::refusal(400, error.to_string().as_bytes()));
+            }
+        };
+        let forwarded = l7::forward_tls(
+            (parsed, handshake),
             upstream,
             backend.as_ref(),
             &connect,
@@ -183,9 +262,16 @@ async fn intercept_tls(tunnel: Tunnel, state: &SharedState) -> Result<()> {
             correlation,
             completion,
         )
-        .await
+        .await;
+        let mut response = answered(&connect, backend.as_ref(), forwarded);
+        pending.set(response.relay.take());
+        Ok(response)
     })
-    .await
+    .await?;
+    match pending.take() {
+        Some(relay) => relay.serve(state.config.upstream_read_deadline).await,
+        None => Ok(()),
+    }
 }
 
 /// Serve one request with hyper, and record the release outcome once the response is written.
@@ -222,7 +308,6 @@ where
     });
     let mut connection = Box::pin(
         hyper::server::conn::http1::Builder::new()
-            .keep_alive(false)
             .half_close(true)
             .auto_date_header(false)
             .max_headers(64)
@@ -289,6 +374,10 @@ fn hyper_response(response: WorkloadResponse) -> Response<ResponseBody> {
     let mut out = Response::new(response.body);
     *out.status_mut() = StatusCode::from_u16(response.status).unwrap_or(StatusCode::BAD_GATEWAY);
     *out.extensions_mut() = response.header_case;
+    if response.status != 101 {
+        let close = HeaderValue::from_static("close");
+        out.headers_mut().insert(hyper::header::CONNECTION, close);
+    }
     if let Some(reason) = response.reason {
         out.extensions_mut()
             .insert(hyper::ext::ReasonPhrase::from_static(reason.as_bytes()));
@@ -329,6 +418,7 @@ mod tests {
             release: None,
             header_case: Default::default(),
             progress: None,
+            relay: None,
         }
     }
 

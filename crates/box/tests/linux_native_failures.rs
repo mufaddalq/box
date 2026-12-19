@@ -2,7 +2,8 @@
 #![cfg(all(
     box_native_kernel_tests,
     target_os = "linux",
-    target_arch = "aarch64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    target_pointer_width = "64",
     feature = "native-filesystem-policy",
     feature = "test-support"
 ))]
@@ -228,12 +229,10 @@ fn selected_native_checks_refuse_without_loader_capabilities() {
     assert!(!run.wait().success());
     assert_eq!(run.line(), "EOF");
     run.unchanged();
-    assert!(
-        run.stderr
-            .lock()
-            .unwrap()
-            .contains("requires CAP_BPF and CAP_PERFMON")
-    );
+    assert!(run.stderr.lock().unwrap().contains(
+        "strands-box: error[B0108]: workload process control failed: native filesystem \
+                 interception requires CAP_BPF and CAP_PERFMON"
+    ));
 }
 
 #[test]

@@ -1,5 +1,5 @@
-//! The host folders the Shell serves, and the effects that act on the identity a path resolved to
-//! (docs/design/decisions.md#a-resolved-token-binds-the-object-it-names).
+//! The host folders the Shell serves, the effects that act on the identity a path resolved to
+//! (docs/design/decisions.md#a-resolved-token-binds-the-object-it-names), and the host's `uname`.
 
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
@@ -12,10 +12,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use strands_shell::os::{
-    DirEntry, Fd, FdKind, FileStat, FileTimes, OpenFlags, Process, TimeChange,
+    DirEntry, Fd, FdKind, FileStat, FileTimes, OpenFlags, Process, SystemInfo, TimeChange,
 };
 
 use crate::kernel::Follow;
+use crate::writes::Writer;
 
 /// The channel depth of one host writer, in chunks.
 const HOST_WRITER_DEPTH: usize = 16;
@@ -61,11 +62,6 @@ pub(super) fn stale_resolution() -> io::Error {
         io::ErrorKind::PermissionDenied,
         "filesystem identity changed during effect admission",
     )
-}
-
-/// The refusal for removing or replacing a mount point.
-pub(super) fn mount_point_busy() -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, "bind mount point is busy")
 }
 
 impl Mounts {
@@ -417,7 +413,7 @@ pub(super) async fn open(
     host_path: &Path,
     flags: &OpenFlags,
     expected: Option<&HostIdentity>,
-) -> io::Result<Fd> {
+) -> io::Result<(Fd, Option<Writer>)> {
     let mut file = open_file(host_path, flags, expected)?;
     if flags.read && !flags.write {
         let mut data = Vec::new();
@@ -425,10 +421,11 @@ pub(super) async fn open(
         let (tx, rx) = strands_shell::os::pipe(data.len().max(64));
         let _ = tx.send(bytes::Bytes::from(data)).await;
         drop(tx);
-        return proc.alloc_fd(FdKind::ChannelReader {
+        let fd = proc.alloc_fd(FdKind::ChannelReader {
             rx,
-            buf: Vec::new(),
-        });
+            buf: bytes::Bytes::new(),
+        })?;
+        return Ok((fd, None));
     }
     if !flags.write {
         return Err(io::Error::new(
@@ -440,33 +437,46 @@ pub(super) async fn open(
         file.seek(SeekFrom::End(0))?;
     }
     let (tx, rx) = strands_shell::os::pipe(HOST_WRITER_DEPTH);
+    let sender = tx.downgrade();
     let failed = Arc::new(AtomicBool::new(false));
     let fd = proc.alloc_fd(FdKind::ChannelWriter {
         tx,
         error_flag: Some(Arc::clone(&failed)),
     })?;
-    tokio::task::spawn_local(drain(rx, file, flags.append, failed));
-    Ok(fd)
+    let drain = Box::pin(drain(rx, file, flags.append, failed));
+    // The drain sets the length to what it wrote on every close that is not an append.
+    let truncated = !flags.append;
+    Ok((
+        fd,
+        Some(Writer {
+            drain,
+            sender,
+            truncated,
+        }),
+    ))
 }
 
-/// Write each chunk to `file` as it arrives, before the writer sees it accepted.
+/// Write each chunk to `file` as it arrives, before the writer sees it accepted, and end with the
+/// bytes written, or the error that stopped the write partway.
 async fn drain(
     mut rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
     mut file: File,
     append: bool,
     failed: Arc<AtomicBool>,
-) {
+) -> io::Result<u64> {
     let mut written = 0_u64;
     while let Some(chunk) = rx.recv().await {
-        if file.write_all(&chunk).is_err() {
+        if let Err(error) = file.write_all(&chunk) {
             failed.store(true, Ordering::Relaxed);
-            return;
+            return Err(error);
         }
         written += chunk.len() as u64;
     }
-    if !append && file.set_len(written).is_err() {
+    if !append && let Err(error) = file.set_len(written) {
         failed.store(true, Ordering::Relaxed);
+        return Err(error);
     }
+    Ok(written)
 }
 
 /// List a host directory.
@@ -808,6 +818,38 @@ fn timespec(change: TimeChange) -> io::Result<libc::timespec> {
     Ok(specification)
 }
 
+/// The host's `uname(2)` fields, or the Shell's virtual system when the call fails.
+pub(super) fn uname() -> SystemInfo {
+    let mut name = std::mem::MaybeUninit::<libc::utsname>::uninit();
+    // SAFETY: name is written before it is read.
+    if unsafe { libc::uname(name.as_mut_ptr()) } != 0 {
+        return SystemInfo::default();
+    }
+    // SAFETY: uname returned 0, so name is initialized.
+    let name = unsafe { name.assume_init() };
+    let field = |chars: &[libc::c_char]| {
+        // SAFETY: uname NUL-terminates each field within its array.
+        unsafe { std::ffi::CStr::from_ptr(chars.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let kernel_name = field(&name.sysname);
+    SystemInfo {
+        // `uname(2)` has no operating-system field. GNU's `uname -o` prints `GNU/Linux`. macOS's
+        // prints nothing, so the kernel name stands in.
+        operating_system: if cfg!(target_os = "linux") {
+            "GNU/Linux".into()
+        } else {
+            kernel_name.clone()
+        },
+        kernel_name,
+        node_name: field(&name.nodename),
+        kernel_release: field(&name.release),
+        kernel_version: field(&name.version),
+        machine: field(&name.machine),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -827,6 +869,28 @@ mod tests {
         assert_eq!(spec(TimeChange::To(before)), (-2, 500_000_000));
         let whole = UNIX_EPOCH - Duration::from_secs(1);
         assert_eq!(spec(TimeChange::To(whole)), (-1, 0));
+    }
+
+    #[test]
+    fn the_host_uname_is_what_the_uname_program_prints() {
+        let printed = |flag| {
+            let output = std::process::Command::new("uname")
+                .arg(flag)
+                .output()
+                .expect("run uname");
+            String::from_utf8_lossy(&output.stdout)
+                .trim_end()
+                .to_string()
+        };
+        let system = uname();
+        assert_eq!(system.kernel_name, printed("-s"));
+        assert_eq!(system.node_name, printed("-n"));
+        assert_eq!(system.kernel_release, printed("-r"));
+        assert_eq!(system.kernel_version, printed("-v"));
+        assert_eq!(system.machine, printed("-m"));
+        // macOS's `uname -o` prints nothing to compare with.
+        #[cfg(target_os = "linux")]
+        assert_eq!(system.operating_system, printed("-o"));
     }
 
     struct Fixture {

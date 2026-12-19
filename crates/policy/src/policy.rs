@@ -58,7 +58,6 @@ pub enum SchemaStage {
 /// One durable policy authority.
 pub struct PolicyEngine {
     authority: Authority,
-    #[cfg(feature = "experimental-idle-flush")]
     history_flusher_active: std::sync::atomic::AtomicBool,
     grammars: ToolGrammars,
     issuer: u64,
@@ -83,8 +82,7 @@ impl std::fmt::Debug for PolicyEngine {
 }
 
 impl PolicyEngine {
-    /// Select event-count and submission-time persistence thresholds for this experiment.
-    #[cfg(feature = "experimental-idle-flush")]
+    /// Select event-count and submission-time persistence thresholds.
     pub fn set_periodic_history(
         &self,
         max_events: u32,
@@ -95,18 +93,15 @@ impl PolicyEngine {
     }
 
     /// Persist all history submitted before this call obtains the authority lock.
-    #[cfg(feature = "experimental-idle-flush")]
     pub fn flush_history(&self) -> Result<(), PolicyError> {
         self.authority.flush_history()
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     pub(crate) fn flush_history_for_timer(&self) -> Result<(), PolicyError> {
         self.authority.flush_history_for_timer()
     }
 
     /// Start one owned idle-flush worker; stop event producers before shutting down its guard.
-    #[cfg(feature = "experimental-idle-flush")]
     pub fn start_history_flusher(
         self: &Arc<Self>,
         interval: std::time::Duration,
@@ -133,7 +128,6 @@ impl PolicyEngine {
         }
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     pub(crate) fn release_history_flusher(&self) {
         self.history_flusher_active
             .store(false, std::sync::atomic::Ordering::Release);
@@ -223,7 +217,6 @@ impl PolicyEngine {
             issuer,
             effective,
             observer: None,
-            #[cfg(feature = "experimental-idle-flush")]
             history_flusher_active: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -345,6 +338,14 @@ impl PolicyEngine {
     #[must_use]
     pub fn observed_by(mut self, observer: Arc<dyn crate::observe::DecisionObserver>) -> Self {
         self.observer = Some(observer);
+        self
+    }
+
+    /// This engine in log-only mode, for its whole life: a recorded policy denial returns `Allow` with
+    /// [`Decision::would_deny`] set.
+    #[must_use]
+    pub fn log_only(mut self) -> Self {
+        self.authority.set_log_only();
         self
     }
 
@@ -624,10 +625,12 @@ impl PolicyEngine {
     /// The per-tool refinement for one `tools/call`, and the `::response` an allowed call owes.
     ///
     /// Returns `Allow` when the composed schema declares no per-tool action for the tool (it rides
-    /// the coarse grant) or when no rule forbids it; returns `Deny` only on an explicit `forbid` or
-    /// an evaluation fault. `arguments` is the raw `params.arguments`, typed against the composed
-    /// schema by the engine's request gate (`context_for`'s `from_json`). The pending response is
-    /// present only when the call is allowed and its per-tool request was recorded.
+    /// the coarse grant) or when no rule forbids it, and, in log-only mode, for a recorded `forbid`
+    /// with `would_deny` set. Returns `Deny` on an explicit `forbid` when enforcing, an evaluation
+    /// fault, a degraded tool, or a tool whose schema is still pending. `arguments` is the raw
+    /// `params.arguments`, typed against the composed schema by the engine's request gate
+    /// (`context_for`'s `from_json`). The pending response is present only when the call goes ahead
+    /// and its per-tool request was recorded.
     pub fn refine_tool_call(
         &self,
         governed: &GovernedBox,
@@ -635,6 +638,39 @@ impl PolicyEngine {
         server: &str,
         tool: &str,
         arguments: &serde_json::Value,
+    ) -> (Decision, Option<crate::PendingToolResponse>) {
+        self.refine_tool_call_in_schema(governed, principal, server, tool, arguments, None)
+    }
+
+    /// Refines a tool call under its source's schema in one authority transaction.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn refine_tool_call_with_schema(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        server: &str,
+        tool: &str,
+        arguments: &serde_json::Value,
+        fragment: &std::sync::Arc<str>,
+    ) -> (Decision, Option<crate::PendingToolResponse>) {
+        self.refine_tool_call_in_schema(
+            governed,
+            principal,
+            server,
+            tool,
+            arguments,
+            Some(fragment),
+        )
+    }
+
+    fn refine_tool_call_in_schema(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        server: &str,
+        tool: &str,
+        arguments: &serde_json::Value,
+        fragment: Option<&std::sync::Arc<str>>,
     ) -> (Decision, Option<crate::PendingToolResponse>) {
         let identity = crate::schema::ActionIdentity::mcp_tool(server, tool);
         let request = Request::McpCall {
@@ -645,9 +681,14 @@ impl PolicyEngine {
             uri: None,
             arguments: Some(arguments),
         };
-        let (decision, pending) = self
-            .authority
-            .refine_tool_call(governed, principal, &request, &identity);
+        let (decision, pending) = match fragment {
+            Some(fragment) => self.authority.refine_tool_call_with_schema(
+                governed, principal, &request, &identity, server, fragment,
+            ),
+            None => self
+                .authority
+                .refine_tool_call(governed, principal, &request, &identity),
+        };
         (
             self.conclude(&identity, request.resource(), decision),
             pending,
@@ -903,7 +944,6 @@ unless temporal {
         );
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     #[test]
     fn final_flush_reports_a_clock_delayed_outcome_until_recovery() {
         use std::time::Duration;
@@ -965,7 +1005,6 @@ unless temporal {
             .expect("a recovered final flush can record the outcome");
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     #[test]
     fn periodic_flush_keeps_a_clock_delayed_outcome_retryable() {
         use std::time::{Duration, Instant};
@@ -1166,6 +1205,7 @@ permit(principal == Box::Agent::"self", action == Box::Action::"http:request", r
                 path: "/v1",
                 body_bytes: 10,
                 intercepted: true,
+                websocket: false,
             },
         ]
     }
@@ -1819,6 +1859,42 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
         );
     }
 
+    /// A reload whose rule carries an unknown annotation is refused, and the previous policy
+    /// keeps serving.
+    #[test]
+    fn a_reload_with_an_unknown_annotation_is_refused_and_leaves_the_previous_policy_in_force() {
+        let history = tempfile::tempdir().expect("history directory");
+        let path = history.path().join("dogwood.redb");
+
+        let working = source(r#"permit(principal, action == Box::Action::"fs:write", resource);"#);
+        let engine = PolicyEngine::open_staged(&Operator::unanchored(), working, &path)
+            .expect("the working policy opens");
+        let target = reload_target();
+        assert!(
+            write_allowed(&engine, &target),
+            "the working policy permits the write"
+        );
+
+        let error = engine
+            .reload(&source(
+                r#"@owner("team-a")
+                   forbid(principal, action == Box::Action::"fs:write", resource);"#,
+            ))
+            .expect_err("a rule with an unknown annotation is refused");
+        assert!(
+            matches!(
+                error,
+                PolicyStagingError::Policy(PolicyError::UnknownAnnotation(_))
+            ),
+            "expected an unknown-annotation refusal, got {error}"
+        );
+
+        assert!(
+            write_allowed(&engine, &target),
+            "the refused reload left the previous policy in force"
+        );
+    }
+
     fn read_tool(engine: &PolicyEngine, server: &str) -> Decision {
         engine
             .refine_tool_call(
@@ -1934,5 +2010,64 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
             .reload(&source("permit(principal, action, resource);"))
             .unwrap();
         assert!(read_tool(&engine, "alpha").is_allow());
+    }
+
+    /// **An evaluation fault still denies in log-only mode**, through the whole engine.
+    #[test]
+    fn an_evaluation_fault_still_denies_in_log_only_mode() {
+        let history = tempfile::tempdir().expect("history directory");
+        let engine = PolicyEngine::open(
+            source("permit(principal, action, resource);"),
+            &history.path().join("dogwood.redb"),
+        )
+        .unwrap()
+        .log_only();
+        engine.poison_store_for_test();
+        let (decision, _) = engine.decide(
+            &GovernedBox::assigned("test-box"),
+            &Principal::agent(),
+            &Request::Connect {
+                host: "example.com",
+                ip: None,
+                port: 443,
+            },
+        );
+        assert!(
+            matches!(
+                decision,
+                Decision::Deny {
+                    reason: crate::DenyReason::InternalFault,
+                    ..
+                }
+            ),
+            "{decision:?}"
+        );
+    }
+
+    /// **A degraded tool still denies in log-only mode.** Its rule never validated, so letting it
+    /// through would make a broken policy fail open.
+    #[test]
+    fn a_degraded_tool_still_denies_in_log_only_mode() {
+        let history = tempfile::tempdir().expect("history directory");
+        let engine = PolicyEngine::open_staged(
+            &Operator::unanchored(),
+            source(
+                r#"permit(principal, action, resource);
+                   forbid(principal, action == alpha::Action::"read", resource)
+                   when { context.input.never_declared == "x" };"#,
+            ),
+            &history.path().join("dogwood.redb"),
+        )
+        .unwrap()
+        .log_only();
+        engine
+            .stage_mcp_schema("alpha", mcp_fragment("alpha", "read"))
+            .unwrap();
+        engine.finish_mcp_discovery().unwrap();
+        let decision = read_tool(&engine, "alpha");
+        assert!(
+            !decision.is_allow(),
+            "a degraded tool stays blocked: {decision:?}"
+        );
     }
 }

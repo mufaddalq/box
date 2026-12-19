@@ -25,6 +25,9 @@
 //! carries the same environment: a test must not pass merely because the secret was
 //! present for one of the two.
 
+// Lines a test helper writes to stderr are test output, not Box Core messages.
+#![allow(clippy::print_stderr)]
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Output};
@@ -45,12 +48,14 @@ const REAL_SECRET: &str = "sk_live_e2e_realsecret_2f9c";
 /// The environment variable the operator points the locator at.
 const SECRET_VARIABLE: &str = "STRANDS_BOX_E2E_TOKEN";
 
-/// A tiny HTTPS upstream that records the `Authorization` header of each request.
+/// A tiny HTTPS upstream that records the request head of each request.
 ///
 /// Speaks TLS with a self-signed leaf for `localhost`.
 struct RecordingUpstream {
     port: u16,
     seen: Arc<Mutex<Vec<String>>>,
+    /// The upstream's self-signed certificate, which no built-in root vouches for.
+    certificate_pem: String,
 }
 
 impl RecordingUpstream {
@@ -65,6 +70,7 @@ impl RecordingUpstream {
             .with_single_cert(vec![certificate.cert.der().clone()], key)
             .expect("server TLS config");
 
+        let certificate_pem = certificate.cert.pem();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind upstream");
         let port = listener.local_addr().expect("upstream addr").port();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -82,16 +88,38 @@ impl RecordingUpstream {
             }
         });
 
-        Self { port, seen }
+        Self {
+            port,
+            seen,
+            certificate_pem,
+        }
     }
 
     /// Every `Authorization` value this upstream has received.
     fn authorizations(&self) -> Vec<String> {
-        self.seen.lock().expect("upstream lock").clone()
+        self.header_values("authorization")
+            .into_iter()
+            .map(|value| value.unwrap_or_else(|| "<absent>".to_string()))
+            .collect()
+    }
+
+    /// The value of header `name` on each request this upstream has received, in order.
+    fn header_values(&self, name: &str) -> Vec<Option<String>> {
+        self.seen
+            .lock()
+            .expect("upstream lock")
+            .iter()
+            .map(|head| {
+                head.lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(header, _)| header.trim().eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.trim().to_string())
+            })
+            .collect()
     }
 }
 
-/// Terminate one TLS connection, record its `Authorization`, and reply `200`.
+/// Terminate one TLS connection, record its request head, and reply `200`.
 fn serve_one(
     stream: TcpStream,
     config: Arc<rustls::ServerConfig>,
@@ -110,13 +138,11 @@ fn serve_one(
         head.push(byte[0]);
     }
     let head = String::from_utf8_lossy(&head).into_owned();
-    let authorization = head
-        .lines()
-        .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
-        .and_then(|line| line.split_once(':'))
-        .map(|(_, value)| value.trim().to_string())
-        .unwrap_or_else(|| "<absent>".to_string());
-    recorded.lock().expect("upstream lock").push(authorization);
+    // The request line holds no `:` before its target's port, so only header lines match a name.
+    let head = head
+        .split_once("\r\n")
+        .map_or(head.clone(), |(_, rest)| rest.to_string());
+    recorded.lock().expect("upstream lock").push(head);
 
     // A body the test can look for, and which must not carry the secret.
     let body = br#"{"ok":true}"#;
@@ -355,20 +381,29 @@ fn an_undeliverable_credential_scheme_is_refused_at_configure() {
     }
 }
 
+/// The `[experimental-features]` table that a secret source needed in an earlier build.
+const FORMER_SWITCH: &str = "[experimental-features]\nsecret-sources = true\n";
+
 /// The body of a configuration that declares `program` as the source for `op://`, with `rest`
-/// after the declaration.
-fn declared_source(switch: bool, program: &str, rest: &str) -> String {
-    let switch = if switch {
-        "[experimental-features]\nsecret-sources = true\n"
-    } else {
-        ""
-    };
+/// after the declaration and no `[experimental-features]` table.
+fn declared_source(program: &str, rest: &str) -> String {
     format!(
-        "{switch}[secret-source.op]\nprotocol = \"box.secret-source.v1\"\n\
+        "[secret-source.op]\nprotocol = \"box.secret-source.v1\"\n\
          command = [{program:?}, \"read\", \"op://{{ref}}\"]\n\
          pass-secret-env = [\"OP_SERVICE_ACCOUNT_TOKEN\", \"OP_SESSION_*\"]\n\
          reads = [\"~/.config/op\"]\n{rest}"
     )
+}
+
+/// A request for a box whose `config` declares a secret source, in an operator home that holds
+/// each folder that this suite protects.
+fn with_vault(name: &str, policy: &str, config: &str) -> Request {
+    let request = Request::with_config(name, policy, config);
+    for folder in [".config/op", ".aws"] {
+        std::fs::create_dir_all(request.operator_home().join(folder))
+            .expect("create a folder of the vault");
+    }
+    request
 }
 
 /// A route that reads its secret through the declared `op://` source.
@@ -376,20 +411,40 @@ const DECLARED_ROUTE: &str = "[egress.c]\ndestinations = [\"api.example.test\"]\
      secret.ref = \"op://Personal/GitHub/token\"\nsecret.env = \"GH_TOKEN\"\n";
 
 /// The secret that a stand-in program prints, which must never appear inside the box.
-#[cfg(target_os = "macos")]
 const DECLARED_SECRET: &str = "sk_live_declared_realsecret_9b3d";
 
 /// The workload variable that holds the placeholder of a declared secret, which no test sets.
-#[cfg(target_os = "macos")]
 const DECLARED_VARIABLE: &str = "STRANDS_BOX_E2E_DECLARED_TOKEN";
 
+/// The host's `stat`, linked under a name the Shell does not implement, since the Shell runs its
+/// own `stat` ahead of a `[tool.stat]`.
+struct HostStat {
+    directory: tempfile::TempDir,
+}
+
+impl HostStat {
+    fn new() -> Self {
+        let directory = fixture::short_temporary_home();
+        std::os::unix::fs::symlink("/usr/bin/stat", directory.path().join("host-stat"))
+            .expect("link the host's stat");
+        Self { directory }
+    }
+
+    /// The `[tool]` table that runs it as `host-stat`, followed by `extra` inside that table.
+    fn tool(&self, extra: &str) -> String {
+        let command = self.directory.path().join("host-stat");
+        format!(
+            "[tool.host-stat]\ncommand = [{:?}]\n{extra}",
+            command.display().to_string()
+        )
+    }
+}
+
 /// A stand-in for a vault program, which appends its arguments to `runs` each time it starts.
-#[cfg(target_os = "macos")]
 struct StandInProgram {
     directory: tempfile::TempDir,
 }
 
-#[cfg(target_os = "macos")]
 impl StandInProgram {
     /// Write the program, whose shell text after the `runs` line is `body`.
     fn new(body: &str) -> Self {
@@ -428,7 +483,6 @@ impl StandInProgram {
 }
 
 /// A route to `endpoint` whose secret the declared `op://` source reads.
-#[cfg(target_os = "macos")]
 fn declared_route(endpoint: &str, reference: &str) -> String {
     format!(
         "[egress.c]\ndestinations = [\"{endpoint}\"]\nsecret.ref = \"{reference}\"\n\
@@ -437,7 +491,6 @@ fn declared_route(endpoint: &str, reference: &str) -> String {
 }
 
 /// Each `secret_fetched` record in `records`: its outcome, subject, detail, and reason.
-#[cfg(target_os = "macos")]
 fn secret_fetch_records(records: &str) -> Vec<[String; 4]> {
     let mut fetched = Vec::new();
     for line in records.lines() {
@@ -469,7 +522,6 @@ fn secret_fetch_records(records: &str) -> Vec<[String; 4]> {
 }
 
 /// Each file under `directory` that holds `needle`.
-#[cfg(target_os = "macos")]
 fn files_holding(directory: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
     let mut holding = Vec::new();
     let mut pending = vec![directory.to_path_buf()];
@@ -498,7 +550,6 @@ fn files_holding(directory: &std::path::Path, needle: &str) -> Vec<std::path::Pa
 /// **A run reads a declared secret once before the workload starts**: the workload holds a
 /// placeholder in a variable that the operator did not set, the read is recorded, the record
 /// stores the declaration, and no file under the operator's home holds the secret.
-#[cfg(target_os = "macos")]
 #[test]
 fn a_declared_secret_is_read_at_startup_and_the_workload_holds_a_placeholder() {
     if !fixture::namespace_launcher_is_usable() {
@@ -507,11 +558,10 @@ fn a_declared_secret_is_read_at_startup_and_the_workload_holds_a_placeholder() {
     let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
     let upstream = RecordingUpstream::start();
     let endpoint = format!("localhost:{}", upstream.port);
-    let (box_, output) = Request::with_config(
+    let (box_, output) = with_vault(
         "declared-read",
         &permit_egress_to("localhost", upstream.port),
         &declared_source(
-            true,
             &program.path(),
             &declared_route(&endpoint, "op://Personal/GitHub/token"),
         ),
@@ -522,7 +572,7 @@ fn a_declared_secret_is_read_at_startup_and_the_workload_holds_a_placeholder() {
     assert!(output.status.success(), "the box must start: {stderr}");
     assert!(
         stderr.contains(&format!(
-            "strands-box: [secret-source.op]: reads each op:// secret with {}, which runs \
+            "strands-box: note[B0203]: [secret-source.op]: reads each op:// secret with {}, which runs \
              outside every sandbox\n",
             program.path()
         )),
@@ -551,7 +601,8 @@ fn a_declared_secret_is_read_at_startup_and_the_workload_holds_a_placeholder() {
     assert_eq!(record["version"].as_integer(), Some(39));
     assert_eq!(
         record["experimental-features"]["secret-sources"].as_bool(),
-        Some(true)
+        Some(true),
+        "the record holds the former switch, so an earlier build reopens the box"
     );
     let expected: toml::Value = toml::from_str(&format!(
         "protocol = \"box.secret-source.v1\"\n\
@@ -606,10 +657,138 @@ fn a_declared_secret_is_read_at_startup_and_the_workload_holds_a_placeholder() {
     );
 }
 
+/// The stored record of `box_`, as text.
+fn stored_record(box_: &Configured) -> String {
+    std::fs::read_to_string(box_.root().join("private/box.toml"))
+        .expect("the box started, so the record is stored")
+}
+
+/// **`secret-sources = true` in `[experimental-features]` changes nothing, and `false` beside a
+/// table is refused**, through the shipped binary: with no key and with `true` the box starts,
+/// the program reads the secret, and the box stores one record. With `false` no program starts
+/// and the box stores nothing.
+#[test]
+fn the_former_switch_changes_nothing_at_true_and_is_refused_at_false_beside_a_table() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let attempt = |name: &str, switch: &str| {
+        let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
+        let (box_, output) = with_vault(
+            name,
+            &permit_egress_to("api.example.test", 443),
+            &format!(
+                "{switch}{}",
+                declared_source(
+                    &program.path(),
+                    &declared_route("api.example.test", "op://Personal/GitHub/token"),
+                )
+            ),
+        )
+        .attempt();
+        (program, box_, output)
+    };
+    let features = |name: &str, switch: &str| {
+        let (program, box_, output) = attempt(name, switch);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{name}: the box must start: {stderr}"
+        );
+        assert_eq!(
+            program.runs(),
+            ["read op://Personal/GitHub/token"],
+            "{name}"
+        );
+        let record: toml::Value =
+            toml::from_str(&stored_record(&box_)).expect("the record is TOML");
+        assert_eq!(record["version"].as_integer(), Some(39), "{name}");
+        assert!(record["secret-source"].get("op").is_some(), "{name}");
+        record["experimental-features"].clone()
+    };
+    let none = features("switch-none", "");
+    assert_eq!(
+        none,
+        toml::from_str::<toml::Value>("native-filesystem-policy = false\nsecret-sources = true")
+            .expect("TOML"),
+        "the record of a box with a source holds the former switch"
+    );
+    assert_eq!(features("switch-true", FORMER_SWITCH), none);
+
+    let (program, box_, output) = attempt(
+        "switch-false",
+        "[experimental-features]\nsecret-sources = false\n",
+    );
+    assert_refused(
+        &box_,
+        &output,
+        &[
+            "invalid `[secret-source.op]` table: `secret-sources = false` in \
+           `[experimental-features]` does not stop a secret source: remove this table to stop \
+           the source, or remove the key",
+        ],
+    );
+    assert_eq!(program.runs(), Vec::<String>::new(), "no program starts");
+    assert!(
+        !box_.root().join("private/box.toml").exists(),
+        "a refused configuration stores no record"
+    );
+}
+
+/// **A box that was stored with the `secret-sources` switch still starts**, and the operator
+/// who removes the switch from `box.toml` keeps the stored record as it is.
+#[test]
+fn a_box_that_was_stored_with_the_switch_starts_after_the_switch_is_removed() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
+    let body = declared_source(
+        &program.path(),
+        &declared_route("api.example.test", "op://Personal/GitHub/token"),
+    );
+    let (box_, output) = with_vault(
+        "stored-switch",
+        &permit_egress_to("api.example.test", 443),
+        &format!("{FORMER_SWITCH}{body}"),
+    )
+    .attempt();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the box must start: {stderr}");
+    let stored = stored_record(&box_);
+    assert!(
+        stored.contains(
+            "[experimental-features]\nnative-filesystem-policy = false\nsecret-sources = true\n"
+        ),
+        "{stored}"
+    );
+
+    // The operator removes the switch from `box.toml`: the record opens, and it is not stored
+    // again, because it equals the configuration.
+    let config = std::fs::read_to_string(box_.config()).expect("read box.toml");
+    assert!(config.contains(FORMER_SWITCH), "{config}");
+    std::fs::write(box_.config(), config.replace(FORMER_SWITCH, "")).expect("write box.toml");
+    let output = Command::new(fixture::box_binary())
+        .arg("run")
+        .arg("--config")
+        .arg(box_.config())
+        .arg("--")
+        .env("HOME", box_.operator_home())
+        .output()
+        .expect("spawn strands-box run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the box must start: {stderr}");
+    assert!(
+        !stderr.contains(" updated "),
+        "the run stores no record: {stderr}"
+    );
+    assert_eq!(stored_record(&box_), stored);
+    assert_eq!(program.runs().len(), 2, "each run reads the secret once");
+}
+
 /// **A write grant over the program of a secret source stops the box before the program
 /// starts**, for a route and for a telemetry target, so no workload can replace a program that
 /// Box runs.
-#[cfg(target_os = "macos")]
 #[test]
 fn a_write_grant_over_a_secret_source_program_is_refused() {
     if !fixture::namespace_launcher_is_usable() {
@@ -634,10 +813,10 @@ fn a_write_grant_over_a_secret_source_program_is_refused() {
             .path()
             .canonicalize()
             .expect("the program folder resolves");
-        let (box_, output) = Request::with_config(
+        let (box_, output) = with_vault(
             name,
             &permit_egress_to("api.example.test", 443),
-            &declared_source(true, &program.path(), &secret),
+            &declared_source(&program.path(), &secret),
         )
         .agent_read(&[&folder])
         .agent_write(&[&folder])
@@ -664,7 +843,6 @@ fn a_write_grant_over_a_secret_source_program_is_refused() {
 /// The body of a configuration whose `op://` source runs `program` for one route and protects
 /// `~/.config/op`, and whose `aws-secretsmanager://` source protects `~/.aws` and a path that is
 /// not there, with `rest` after them.
-#[cfg(target_os = "macos")]
 fn protecting_sources(program: &str, rest: &str) -> String {
     let route = declared_route("api.example.test", "op://Personal/GitHub/token");
     format!(
@@ -672,13 +850,12 @@ fn protecting_sources(program: &str, rest: &str) -> String {
          command = [{program:?}, \"get\", \"{{ref}}\"]\n\
          pass-secret-env = [\"AWS_SECRET_ACCESS_KEY\"]\nreads = [\"~/.aws\"]\n\
          deny = [\"~/Library/Group Containers/vault\"]\n{rest}",
-        declared_source(true, program, &route)
+        declared_source(program, &route)
     )
 }
 
 /// The refusal of a grant that reaches `path`, which the `list` entry `entry` of the source
 /// `scheme` protects.
-#[cfg(target_os = "macos")]
 fn source_path_refusal(path: &std::path::Path, scheme: &str, list: &str, entry: &str) -> String {
     format!(
         "is refused: this grant reaches {}, which the secret source `{scheme}` keeps from each \
@@ -691,7 +868,6 @@ fn source_path_refusal(path: &std::path::Path, scheme: &str, list: &str, entry: 
 /// **A grant that reaches a path of a secret source stops the box before a program starts**:
 /// a credential store that a tool names exactly, a folder of the agent that holds the path, and
 /// a path that is not there under a stdio MCP server.
-#[cfg(target_os = "macos")]
 #[test]
 fn a_grant_over_a_path_of_a_secret_source_is_refused() {
     if !fixture::namespace_launcher_is_usable() {
@@ -707,7 +883,7 @@ fn a_grant_over_a_path_of_a_secret_source_is_refused() {
         ("protected-absent", server, None),
     ] {
         let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
-        let mut request = Request::with_config(
+        let mut request = with_vault(
             name,
             &permit_egress_to("api.example.test", 443),
             &protecting_sources(&program.path(), rest),
@@ -716,9 +892,6 @@ fn a_grant_over_a_path_of_a_secret_source_is_refused() {
             .operator_home()
             .canonicalize()
             .expect("the operator home resolves");
-        for folder in [".aws", ".config/op"] {
-            std::fs::create_dir_all(home.join(folder)).expect("create a folder of the vault");
-        }
         let expected = match name {
             "protected-store" => format!(
                 "`[tool.aws]` filesystem entry \"~/.aws\" {}",
@@ -754,13 +927,65 @@ fn a_grant_over_a_path_of_a_secret_source_is_refused() {
     }
 }
 
+/// **A grant that reaches an absent path of a plugin's list stops the box on each operating
+/// system**: with `reads = ["~/.config/op", "~/.op"]` and only the first folder there, a tool
+/// that reads `~/.op` is refused before a program starts, and the same table with no such grant
+/// starts.
+#[test]
+fn a_grant_over_an_absent_path_of_a_plugin_list_is_refused() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let attempt = |name: &str, tool: &str| {
+        let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
+        let request = Request::with_config(
+            name,
+            &permit_egress_to("api.example.test", 443),
+            &format!(
+                "[secret-source.op]\nprotocol = \"box.secret-source.v1\"\n\
+                 command = [{:?}, \"read\", \"op://{{ref}}\"]\n\
+                 reads = [\"~/.config/op\", \"~/.op\"]\n{}{tool}",
+                program.path(),
+                declared_route("api.example.test", "op://Personal/GitHub/token")
+            ),
+        );
+        let home = request
+            .operator_home()
+            .canonicalize()
+            .expect("the operator home resolves");
+        std::fs::create_dir_all(home.join(".config/op")).expect("the folder of the vault");
+        let (box_, output) = request.attempt();
+        (program, home, box_, output)
+    };
+
+    let (program, home, box_, output) = attempt(
+        "plugin-absent-grant",
+        "[tool.old]\ncommand = [\"/usr/bin/true\"]\n[tool.old.filesystem]\nread = [\"~/.op\"]\n",
+    );
+    assert_refused(
+        &box_,
+        &output,
+        &[&format!(
+            "`[tool.old]` filesystem entry \"~/.op\" {}",
+            source_path_refusal(&home.join(".op"), "op", "reads", "~/.op")
+        )],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("reads each op:// secret"), "{stderr}");
+    assert_eq!(program.runs(), Vec::<String>::new());
+
+    // The control: the same lists with no grant above them.
+    let (program, _, _box, output) = attempt("plugin-absent-start", "");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the box must start: {stderr}");
+    assert_eq!(program.runs(), ["read op://Personal/GitHub/token"]);
+}
+
 /// The value of a vault credential of the operator, which must never appear inside the box.
-#[cfg(target_os = "macos")]
 const VAULT_CREDENTIAL: &str = "ops_vault_credential_of_the_operator_41c7";
 
 /// **The program of a source gets the operator's value of a `pass-secret-env` variable, and a
 /// workload does not**: the box starts, and the workload holds its own value under that name.
-#[cfg(target_os = "macos")]
 #[test]
 fn a_workload_holds_a_placeholder_under_the_name_of_a_vault_credential() {
     if !fixture::namespace_launcher_is_usable() {
@@ -770,7 +995,7 @@ fn a_workload_holds_a_placeholder_under_the_name_of_a_vault_credential() {
         "printf '%s' \"$OP_SERVICE_ACCOUNT_TOKEN\" > \"$0.credential\"\n\
          printf '%s\\n' {DECLARED_SECRET}"
     ));
-    let (box_, output) = Request::with_config(
+    let (box_, output) = with_vault(
         "protected-run",
         &permit_egress_to("api.example.test", 443),
         &protecting_sources(&program.path(), ""),
@@ -798,10 +1023,9 @@ fn a_workload_holds_a_placeholder_under_the_name_of_a_vault_credential() {
 }
 
 /// **A tool cannot see a path of a secret source, and policy alone decides the Shell there**: a
-/// tool with no grant of its own reads the size of an ordinary file under the home and gets
-/// nothing for a file that a source protects. Stated limit: a write that policy permits changes
-/// a file of one source through the Shell, and a `forbid` rule keeps the file of the other.
-#[cfg(target_os = "macos")]
+/// tool reads the size of an ordinary file under the home and gets nothing for a file that a
+/// source protects. Stated limit: a write that policy permits changes a file of one source
+/// through the Shell, and a `forbid` rule keeps the file of the other.
 #[test]
 fn a_tool_cannot_see_a_path_of_a_secret_source_and_policy_decides_the_shell() {
     if !fixture::namespace_launcher_is_usable() {
@@ -810,17 +1034,33 @@ fn a_tool_cannot_see_a_path_of_a_secret_source_and_policy_decides_the_shell() {
     const POLICY: &str = r#"
 permit(principal, action == Box::Action::"shell:exec", resource);
 permit(principal, action == Box::Action::"shell:spawn", resource)
-when { context.input.program == "stat" };
+when { context.input.program == "host-stat" };
 permit(principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], resource);
 forbid(principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], resource)
 when { context.input.path == "~/.aws" || context.input.path like "~/.aws/*" };
 "#;
     const SETTINGS: &str = "the settings of the vault";
+    // The size of a file, as the `stat` of each operating system prints it.
+    let size = if cfg!(target_os = "macos") {
+        "-f plain=%z"
+    } else {
+        "-c plain=%s"
+    };
+    // On macOS the tool finds the ordinary file with no grant, so the sandbox is what hides the
+    // file of the vault. On Linux a tool sees no file under the home without a grant, so it has
+    // one for the ordinary file, and the tool half shows only that no grant reaches the vault:
+    // `a_tool_reads_an_empty_file_in_place_of_a_protected_file` pins what the sandbox covers.
+    let stat = HostStat::new();
+    let tool = stat.tool(if cfg!(target_os = "linux") {
+        "[tool.host-stat.filesystem]\nread_file = [\"~/notes.txt\"]\n"
+    } else {
+        ""
+    });
     let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
-    let request = Request::with_config(
+    let request = with_vault(
         "protected-tool",
         POLICY,
-        &protecting_sources(&program.path(), "[tool.stat]\ncommand = [\"stat\"]\n"),
+        &protecting_sources(&program.path(), &tool),
     );
     let home = request
         .operator_home()
@@ -831,18 +1071,16 @@ when { context.input.path == "~/.aws" || context.input.path like "~/.aws/*" };
         home.join(".config/op/config"),
         home.join(".aws/config"),
     );
-    for folder in [".config/op", ".aws"] {
-        std::fs::create_dir_all(home.join(folder)).expect("create a folder of a vault");
-    }
     std::fs::write(&plain, "0123456789").expect("write an ordinary file");
     for file in [&settings, &forbidden] {
         std::fs::write(file, SETTINGS).expect("write the settings");
     }
     let box_ = request.expect();
 
+    let vault = size.replace("plain", "vault");
     let output = box_.bash(&format!(
-        "zsh -lc 'stat -f plain=%z \"{plain}\"'; echo \"plain_rc=$?\"\n\
-         zsh -lc 'stat -f vault=%z \"{settings}\"'; echo \"vault_rc=$?\"\n\
+        "zsh -lc 'host-stat {size} \"{plain}\"'; echo \"plain_rc=$?\"\n\
+         zsh -lc 'host-stat {vault} \"{settings}\"'; echo \"vault_rc=$?\"\n\
          zsh -lc 'printf changed > \"{plain}\"'; echo \"plain_write_rc=$?\"\n\
          zsh -lc 'printf changed > \"{settings}\"'; echo \"vault_write_rc=$?\"\n\
          zsh -lc 'printf changed > \"{forbidden}\"'; echo \"forbidden_write_rc=$?\"\n",
@@ -880,10 +1118,68 @@ when { context.input.path == "~/.aws" || context.input.path like "~/.aws/*" };
     assert!(!printed("forbidden_write_rc=0"), "{output:?}");
 }
 
+/// **On Linux, the sandbox of a tool holds an empty file in place of a protected file** that
+/// lies in a folder that Box adds to that sandbox itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tool_reads_an_empty_file_in_place_of_a_protected_file() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    // A file under `/usr/lib`, which Box adds to the sandbox of each tool, and a file that Box
+    // adds by its own name.
+    const PROTECTED: &str = "/usr/lib/os-release";
+    const CONTROL: &str = "/etc/ld.so.cache";
+    const POLICY: &str = r#"
+permit(principal, action == Box::Action::"shell:exec", resource);
+permit(principal, action == Box::Action::"shell:spawn", resource)
+when { context.input.program == "host-stat" };
+"#;
+    let size = |path: &str| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|metadata| metadata.is_file() && metadata.len() > 0)
+            .map(|metadata| metadata.len())
+    };
+    let (Some(protected), Some(control)) = (size(PROTECTED), size(CONTROL)) else {
+        println!("skipping: {PROTECTED} or {CONTROL} is not a file with content on this host");
+        return;
+    };
+    let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
+    let route = declared_route("api.example.test", "op://Personal/GitHub/token");
+    let stat = HostStat::new();
+    // The `deny` key comes first, so that it is a key of the `[secret-source.op]` table.
+    let box_ = with_vault(
+        "protected-cell",
+        POLICY,
+        &declared_source(
+            &program.path(),
+            &format!("deny = [{PROTECTED:?}]\n{route}{}", stat.tool("")),
+        ),
+    )
+    .expect();
+
+    let output = box_.bash(&format!(
+        "zsh -lc 'host-stat -c control=%s {CONTROL}'; echo \"control_rc=$?\"\n\
+         zsh -lc 'host-stat -c vault=%s {PROTECTED}'; echo \"vault_rc=$?\"\n"
+    ));
+    let seen = String::from_utf8_lossy(&output.stdout).into_owned();
+    let printed = |line: &str| seen.lines().any(|printed| printed == line);
+    assert!(
+        printed(&format!("control={control}")) && printed("control_rc=0"),
+        "the tool must read the size of a file that Box adds, so that the next line means \
+         something: {output:?}"
+    );
+    assert!(
+        printed("vault=0") && printed("vault_rc=0"),
+        "the tool must find an empty file in place of the {protected} bytes of {PROTECTED}: \
+         {output:?}"
+    );
+}
+
 /// **A tool that the run leaves out brings no table to the check of the secret sources**: its
 /// write grant over the program of a source stops no box, and the same table stops the box when
 /// its program is installed.
-#[cfg(target_os = "macos")]
 #[test]
 fn a_left_out_tool_with_a_write_grant_over_a_secret_source_program_stops_no_box() {
     if !fixture::namespace_launcher_is_usable() {
@@ -902,11 +1198,10 @@ fn a_left_out_tool_with_a_write_grant_over_a_secret_source_program_stops_no_box(
             "[tool.spare]\ncommand = [{tool_program:?}]\n[tool.spare.filesystem]\n\
              read = [{grant:?}]\nwrite = [{grant:?}]\n"
         );
-        let (box_, output) = Request::with_config(
+        let (box_, output) = with_vault(
             name,
             &permit_egress_to("api.example.test", 443),
             &declared_source(
-                true,
                 &program.path(),
                 &format!(
                     "{}{tool}",
@@ -940,7 +1235,7 @@ fn a_left_out_tool_with_a_write_grant_over_a_secret_source_program_stops_no_box(
     assert!(output.status.success(), "the box must start: {stderr}");
     assert!(
         stderr.contains(&format!(
-            "strands-box: [tool.spare] left out: {absent} not found\n"
+            "strands-box: note[B0207]: [tool.spare] left out: {absent} not found\n"
         )),
         "{stderr}"
     );
@@ -949,14 +1244,13 @@ fn a_left_out_tool_with_a_write_grant_over_a_secret_source_program_stops_no_box(
 
 /// The stderr of the first run of a new box directory, which must stop, each entry that the
 /// run left in that directory, and the next run in it after `fix` removes the cause.
-#[cfg(target_os = "macos")]
 fn first_run_then_fixed(
     name: &str,
     body: &str,
     request: impl FnOnce(Request) -> Request,
     fix: impl FnOnce(),
 ) -> (String, Vec<String>, Output) {
-    let (box_, output) = request(Request::with_config(
+    let (box_, output) = request(with_vault(
         name,
         &permit_egress_to("api.example.test", 443),
         body,
@@ -985,7 +1279,6 @@ fn first_run_then_fixed(
 
 /// **A run that the check of the secret sources refuses stores nothing in a new box
 /// directory**: the operator removes the cause, and the next run starts in the same directory.
-#[cfg(target_os = "macos")]
 #[test]
 fn a_new_box_directory_starts_after_the_cause_of_a_secret_source_refusal_is_gone() {
     if !fixture::namespace_launcher_is_usable() {
@@ -1000,7 +1293,7 @@ fn a_new_box_directory_starts_after_the_cause_of_a_secret_source_refusal_is_gone
     std::fs::rename(&installed, &later).expect("the program is not installed yet");
     let (stderr, stored, next) = first_run_then_fixed(
         "first-run-absent",
-        &declared_source(true, &program.path(), &route),
+        &declared_source(&program.path(), &route),
         |request| request,
         || std::fs::rename(&later, &installed).expect("the operator installs the program"),
     );
@@ -1026,7 +1319,7 @@ fn a_new_box_directory_starts_after_the_cause_of_a_secret_source_refusal_is_gone
         .expect("the program folder resolves");
     let (stderr, stored, next) = first_run_then_fixed(
         "first-run-writable",
-        &declared_source(true, &link.display().to_string(), &route),
+        &declared_source(&link.display().to_string(), &route),
         |request| request.agent_read(&[&folder]).agent_write(&[&folder]),
         || {
             std::fs::remove_file(&link).expect("the link is removed");
@@ -1053,7 +1346,7 @@ fn a_new_box_directory_starts_after_the_cause_of_a_secret_source_refusal_is_gone
     let marker = program.directory.path().join("signed-in");
     let (stderr, stored, next) = first_run_then_fixed(
         "first-run-route",
-        &declared_source(true, &program.path(), &route),
+        &declared_source(&program.path(), &route),
         |request| request,
         || std::fs::write(&marker, "").expect("the operator signs in"),
     );
@@ -1065,13 +1358,10 @@ fn a_new_box_directory_starts_after_the_cause_of_a_secret_source_refusal_is_gone
     assert_ran(&next);
 }
 
-/// **The limit: a telemetry secret that the program does not return on the first run of a new
-/// box directory leaves a record with no history**, so the next run stops until the operator
-/// empties the directory, because the read runs a program and so comes after Box stores the
-/// record.
-#[cfg(target_os = "macos")]
+/// **A telemetry secret that is not returned on a first run leaves a box directory that the next
+/// run uses**, once the operator signs in.
 #[test]
-fn a_telemetry_secret_that_is_not_returned_on_a_first_run_still_strands_the_box_directory() {
+fn a_new_box_directory_starts_after_a_telemetry_secret_is_not_returned_on_its_first_run() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
@@ -1083,7 +1373,6 @@ fn a_telemetry_secret_that_is_not_returned_on_a_first_run_still_strands_the_box_
     let (stderr, stored, next) = first_run_then_fixed(
         "first-run-otlp",
         &declared_source(
-            true,
             &program.path(),
             "[telemetry.vendor]\nkind = \"otlp\"\ndestination = \"http://127.0.0.1:9\"\n\
              secret.ref = \"op://box/keys#TELEMETRY\"\n",
@@ -1096,19 +1385,17 @@ fn a_telemetry_secret_that_is_not_returned_on_a_first_run_still_strands_the_box_
         "{stderr}"
     );
     assert!(stored.contains(&"private".to_string()), "{stored:?}");
-    let refusal = String::from_utf8_lossy(&next.stderr);
-    assert!(!next.status.success(), "{refusal}");
-    assert!(
-        refusal.contains("the box record is committed, but the history")
-            && refusal.contains("is absent. Wipe the box directory to start again."),
-        "{refusal}"
+    assert_ran(&next);
+    assert_eq!(
+        program.runs().len(),
+        2,
+        "the next run reads the secret: {:?}",
+        String::from_utf8_lossy(&next.stderr)
     );
-    assert_eq!(program.runs().len(), 1, "the next run stops before a read");
 }
 
 /// **A telemetry target and a route that name one secret run the program once**, the target
 /// receives its field of that secret, and both reads are recorded after the collector opens.
-#[cfg(target_os = "macos")]
 #[test]
 fn a_telemetry_target_and_a_route_with_one_secret_run_the_program_once() {
     use std::io::{BufRead as _, BufReader};
@@ -1145,11 +1432,10 @@ fn a_telemetry_target_and_a_route_with_one_secret_run_the_program_once() {
         r#"printf '{"TELEMETRY":"vendor-key-declared","ROUTE":"route-key-declared"}\n'"#,
     );
     let records = program.directory.path().join("records.jsonl");
-    let (_box, output) = Request::with_config(
+    let (_box, output) = with_vault(
         "declared-shared",
         &permit_egress_to("api.example.test", 443),
         &declared_source(
-            true,
             &program.path(),
             &format!(
                 "{}[telemetry.vendor]\nkind = \"otlp\"\n\
@@ -1200,7 +1486,6 @@ fn a_telemetry_target_and_a_route_with_one_secret_run_the_program_once() {
 
 /// **A secret source that returns no secret stops the box before the workload starts**: stderr
 /// holds the words of the program and names the entry, and no record holds those words.
-#[cfg(target_os = "macos")]
 #[test]
 fn a_secret_source_that_fails_stops_the_box_before_the_workload() {
     if !fixture::namespace_launcher_is_usable() {
@@ -1214,18 +1499,17 @@ fn a_secret_source_that_fails_stops_the_box_before_the_workload() {
     );
     let refusal = |entry: &str| {
         format!(
-            "strands-box: error: `{entry}` names a secret that the secret source `op` ({}) did \
+            "strands-box: error[B0104]: `{entry}` names a secret that the secret source `op` ({}) did \
              not return, so the box does not start\n",
             program.path()
         )
     };
 
     // A route: the collector is open, so the read is recorded, without the program's words.
-    let (box_, output) = Request::with_config(
+    let (box_, output) = with_vault(
         "declared-fails",
         &permit_egress_to("api.example.test", 443),
         &declared_source(
-            true,
             &program.path(),
             &declared_route("api.example.test", "op://Personal/GitHub/token"),
         ),
@@ -1235,13 +1519,13 @@ fn a_secret_source_that_fails_stops_the_box_before_the_workload() {
     assert!(!output.status.success(), "the box must not start: {stderr}");
     assert!(
         stderr.ends_with(&format!(
-            "strands-box: [egress.c] secret.ref: {said}{}",
+            "strands-box: error[B0113]: [egress.c] secret.ref: {said}{}",
             refusal("[egress.c] secret.ref")
         )),
         "{stderr}"
     );
     assert!(
-        !stderr.contains("strands-box: starting workload"),
+        !stderr.contains("strands-box: note[B0302]: starting workload"),
         "{stderr}"
     );
     let records = std::fs::read_to_string(box_.root().join("private/telemetry/records.jsonl"))
@@ -1263,11 +1547,10 @@ fn a_secret_source_that_fails_stops_the_box_before_the_workload() {
     assert!(!records.contains("BoxTest"), "{records}");
 
     // A telemetry target: no collector exists yet, so stderr alone states the failed read.
-    let (box_, output) = Request::with_config(
+    let (box_, output) = with_vault(
         "declared-telemetry-fails",
         &permit_egress_to("api.example.test", 443),
         &declared_source(
-            true,
             &program.path(),
             "[telemetry.vendor]\nkind = \"otlp\"\ndestination = \"http://127.0.0.1:9\"\n\
              secret.ref = \"op://box/keys#TELEMETRY\"\n",
@@ -1278,7 +1561,7 @@ fn a_secret_source_that_fails_stops_the_box_before_the_workload() {
     assert!(!output.status.success(), "the box must not start: {stderr}");
     assert!(
         stderr.ends_with(&format!(
-            "strands-box: [telemetry.vendor] secret.ref: {said}{}",
+            "strands-box: error[B0113]: [telemetry.vendor] secret.ref: {said}{}",
             refusal("[telemetry.vendor] secret.ref")
         )),
         "{stderr}"
@@ -1297,7 +1580,6 @@ fn a_secret_source_that_fails_stops_the_box_before_the_workload() {
 
 /// **Each unsafe secret source configuration is refused through the shipped binary**, before a
 /// box exists.
-#[cfg(target_os = "macos")]
 #[test]
 fn an_unsafe_secret_source_configuration_is_refused_at_configure() {
     if !fixture::namespace_launcher_is_usable() {
@@ -1310,21 +1592,14 @@ fn an_unsafe_secret_source_configuration_is_refused_at_configure() {
     };
     for (name, body, expected) in [
         (
-            "src-no-switch",
-            declared_source(false, "/usr/bin/true", DECLARED_ROUTE),
-            "invalid `[secret-source.op]` table: a secret source is experimental: set \
-             `secret-sources = true` in `[experimental-features]` to load it",
-        ),
-        (
             "src-bare-program",
-            declared_source(true, "op", DECLARED_ROUTE),
+            declared_source("op", DECLARED_ROUTE),
             "invalid `[secret-source.op]` table: credential error: the secret source \"op\" \
              names the program \"op\", which is not an absolute path",
         ),
         (
             "src-no-variable",
             declared_source(
-                true,
                 "/usr/bin/true",
                 "[egress.c]\ndestinations = [\"api.example.test\"]\n\
                  secret.ref = \"op://Personal/GitHub/token\"\n",
@@ -1333,16 +1608,12 @@ fn an_unsafe_secret_source_configuration_is_refused_at_configure() {
         ),
         (
             "src-own-credential",
-            declared_source(
-                true,
-                "/usr/bin/true",
-                &env_route("OP_SERVICE_ACCOUNT_TOKEN"),
-            ),
+            declared_source("/usr/bin/true", &env_route("OP_SERVICE_ACCOUNT_TOKEN")),
             "the variable OP_SERVICE_ACCOUNT_TOKEN is a credential of the secret source `op`",
         ),
         (
             "src-own-prefix",
-            declared_source(true, "/usr/bin/true", &env_route("OP_SESSION_abc")),
+            declared_source("/usr/bin/true", &env_route("OP_SESSION_abc")),
             "the variable OP_SESSION_abc is a credential of the secret source `op`",
         ),
         (
@@ -1364,57 +1635,166 @@ fn an_unsafe_secret_source_configuration_is_refused_at_configure() {
     }
 }
 
-/// **`secret.env` is refused while `secret-sources` is off**, through the shipped binary, on each
-/// operating system.
+/// **`secret.env` loads with no `[experimental-features]` table**, through the shipped binary,
+/// on each operating system, and the box stores its record.
 #[test]
-fn a_placeholder_variable_key_is_refused_while_the_switch_is_off() {
+fn a_placeholder_variable_key_loads_with_no_experimental_table() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
     let (box_, output) = attempt_configure(
-        "env-key-no-switch",
+        "env-key-no-table",
         &permit_egress_to("api.example.test", 443),
         &format!(
             "[egress.c]\ndestinations = [\"api.example.test\"]\n\
              secret.ref = \"env://{SECRET_VARIABLE}\"\nsecret.env = \"{SECRET_VARIABLE}\"\n"
         ),
     );
-    assert_refused(
-        &box_,
-        &output,
-        &[
-            "secret.env is experimental: set `secret-sources = true` in \
-           `[experimental-features]` to load it, or remove secret.env, because an env:// \
-           reference already names its variable",
-        ],
-    );
-    assert!(
-        !box_.root().join("private/box.toml").exists(),
-        "a refused configuration stores no record"
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the box must start: {stderr}");
+    let record: toml::Value = toml::from_str(&stored_record(&box_)).expect("the record is TOML");
+    assert_eq!(record["version"].as_integer(), Some(39));
+    assert_eq!(
+        record["experimental-features"]["secret-sources"].as_bool(),
+        Some(true),
+        "the record holds the former switch, which an earlier build needed for `secret.env`"
     );
 }
 
-/// **A declared secret source is refused on an operating system with no protection for it**,
-/// through the shipped binary.
-#[cfg(not(target_os = "macos"))]
+/// **On Linux, a `reads` or `deny` entry whose path does not exist is skipped**: the box starts,
+/// one line names each skipped entry, a tool whose program is a script starts, and the entry
+/// whose path is there is protected.
+#[cfg(target_os = "linux")]
 #[test]
-fn a_declared_secret_source_is_refused_where_no_protection_is_built() {
+fn an_entry_whose_path_is_absent_is_skipped_and_named_and_the_box_starts() {
+    use std::os::unix::fs::PermissionsExt as _;
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let (box_, output) = Request::with_config(
-        "declared-source",
+    const POLICY: &str = r#"
+permit(principal, action == Box::Action::"shell:exec", resource);
+permit(principal, action == Box::Action::"shell:spawn", resource);
+"#;
+    // The folder of an application of macOS, which a Linux host never has.
+    const APP: &str = "~/Library/Group Containers/2BUA8C4S2C.com.1password";
+    let Ok(bash) = std::fs::canonicalize("/bin/bash") else {
+        println!("skipping: /bin/bash does not resolve on this host");
+        return;
+    };
+    let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
+    let tools = fixture::short_temporary_home();
+    let script = tools.path().join("scripted");
+    std::fs::write(&script, "#!/bin/bash\nprintf 'SCRIPT_TOOL_RAN\\n'\n").expect("write the tool");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("make the tool executable");
+    let (script, bash) = (script.display().to_string(), bash.display().to_string());
+    // The lists of a plugin that names each place that a vault can have: one folder is there.
+    let request = Request::with_config(
+        "skipped-entries",
+        POLICY,
+        &format!(
+            "[secret-source.op]\nprotocol = \"box.secret-source.v1\"\n\
+             command = [{:?}, \"read\", \"op://{{ref}}\"]\n\
+             reads = [\"~/.config/op\", \"~/.op\"]\ndeny = [{APP:?}]\n{}\
+             [tool.scripted]\ncommand = [{script:?}]\n\
+             [tool.scripted.filesystem]\nread_file = [{script:?}, {bash:?}]\n",
+            program.path(),
+            declared_route("api.example.test", "op://Personal/GitHub/token")
+        ),
+    );
+    let home = request
+        .operator_home()
+        .canonicalize()
+        .expect("the operator home resolves");
+    std::fs::create_dir_all(home.join(".config/op")).expect("the folder of the vault");
+    std::fs::write(home.join(".config/op/config"), "the settings").expect("the settings");
+    let (box_, output) = request.attempt();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the box must start: {stderr}");
+    let skipped = |list: &str, entry: &str| {
+        format!(
+            "strands-box: note[B0203]: [secret-source.op]: `{list}` entry {entry:?} names {}, which does not \
+             exist when the box starts, so no sandbox denies it in this run\n",
+            home.join(entry.trim_start_matches("~/")).display()
+        )
+    };
+    let lines = format!(
+        "strands-box: note[B0203]: [secret-source.op]: reads each op:// secret with {}, which runs outside \
+         every sandbox\n{}{}",
+        program.path(),
+        skipped("reads", "~/.op"),
+        skipped("deny", APP)
+    );
+    assert!(stderr.contains(&lines), "{stderr}");
+    assert_eq!(program.runs(), ["read op://Personal/GitHub/token"]);
+
+    let output = box_.bash(&format!(
+        "zsh -lc 'scripted'; echo \"script_rc=$?\"\n\
+         if [ -d '{vault}' ]; then echo vault=folder; fi\n\
+         if [ -e '{vault}/config' ]; then echo config=there; fi\n\
+         if [ -e '{home}/.op' ]; then echo skipped=there; fi\n",
+        vault = home.join(".config/op").display(),
+        home = home.display()
+    ));
+    let seen = String::from_utf8_lossy(&output.stdout).into_owned();
+    let printed = |line: &str| seen.lines().any(|printed| printed == line);
+    assert!(
+        printed("SCRIPT_TOOL_RAN") && printed("script_rc=0"),
+        "a tool whose program is a script must start beside a skipped entry: {output:?}"
+    );
+    assert!(
+        printed("vault=folder") && !printed("config=there"),
+        "the agent must find an empty folder in place of the folder that is there: {output:?}"
+    );
+    assert!(!printed("skipped=there"), "{output:?}");
+}
+
+/// **On Linux, a `reads` or `deny` entry that names a socket stops the box before a program
+/// starts and before Box stores a record**, and the refusal says to name the folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_entry_that_names_a_socket_stops_the_box_before_a_program_starts() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
+    let route = declared_route("api.example.test", "op://Personal/GitHub/token");
+    // The socket is outside each folder that the table names. The `deny` key comes first, so
+    // that it is a key of the `[secret-source.op]` table.
+    let request = with_vault(
+        "socket-entry",
         &permit_egress_to("api.example.test", 443),
-        &declared_source(true, "/usr/bin/true", DECLARED_ROUTE),
-    )
-    .attempt();
+        &declared_source(
+            &program.path(),
+            &format!("deny = [\"~/.op/agent.sock\"]\n{route}"),
+        ),
+    );
+    let folder = request
+        .operator_home()
+        .canonicalize()
+        .expect("the operator home resolves")
+        .join(".op");
+    std::fs::create_dir(&folder).expect("the folder of the socket");
+    let socket = folder.join("agent.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("a socket of the vault");
+    let (box_, output) = request.attempt();
     assert_refused(
         &box_,
         &output,
-        &[
-            "invalid `[secret-source.op]` table: a secret source loads on macOS only: protection \
-           of its program and its files from the workload is not built for Linux yet",
-        ],
+        &[&format!(
+            "invalid `[secret-source.op]` table: `deny` entry \"~/.op/agent.sock\" names \
+             {}, which is not a folder or a regular file. On Linux, Box protects only a folder \
+             or a regular file: name the folder that holds it, or remove the entry",
+            socket.display()
+        )],
+    );
+    assert_eq!(program.runs(), Vec::<String>::new());
+    assert_eq!(
+        std::fs::read_dir(box_.root())
+            .expect("the box directory lists")
+            .count(),
+        0,
+        "the refused run stores nothing"
     );
 }
 
@@ -1544,12 +1924,10 @@ fn an_unknown_config_field_is_refused_at_configure() {
 /// A configured destination is reachable through the boundary, and the boundary — not
 /// the workload — decides what is attached.
 ///
-/// The wire-level swap (phantom out, `Real_Secret` upstream) is proven at the proxy layer
-/// in `egress-proxy`'s `interception_e2e.rs::opaque_swap_reaches_upstream_with_real_secret`,
-/// which can supply `upstream_ca_pems` for a fixture upstream. `strands-box` deliberately
-/// does **not** expose that knob — an operator cannot make the box trust an arbitrary
-/// upstream CA — so this layer asserts what only it can: the config-declared destination
-/// is admitted, the request is governed end to end, and the secret never enters the box.
+/// The upstream's certificate is self-signed and the box process names no host trust for it, so
+/// this layer asserts what holds without it: the config-declared destination is admitted, the
+/// request is governed end to end, and the secret never enters the box.
+/// `a_root_the_host_trusts_reaches_the_upstream` proves the swap through a trusted upstream.
 #[test]
 fn a_configured_destination_is_admitted_through_the_boundary() {
     if !fixture::namespace_launcher_is_usable() {
@@ -1578,8 +1956,7 @@ fn a_configured_destination_is_admitted_through_the_boundary() {
         !out.contains("status=403"),
         "the configured destination must be admitted: stdout={out:?} stderr={stderr:?}"
     );
-    // The upstream leg fails closed because the box will not trust a fixture CA, which is
-    // itself the property worth pinning: there is no operator knob to weaken it.
+    // The upstream leg fails closed, because no root the gateway trusts vouches for the fixture.
     assert!(
         !stderr.contains("HTTPS_PROXY is not set"),
         "the daemon's proxy must be seeded into the workload: {stderr:?}"
@@ -1594,6 +1971,763 @@ fn a_configured_destination_is_admitted_through_the_boundary() {
         !out.contains(REAL_SECRET) && !stderr.contains(REAL_SECRET),
         "the real secret must never appear inside the box: {out:?} / {stderr:?}"
     );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Static credsd tokens are read once at startup.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// The access token the fake credsd serves, which must never appear inside the box.
+const CREDSD_TOKEN: &str = "ghp_e2eCredsdTokenExample";
+
+/// The variable that holds a credsd token route's placeholder.
+const CREDSD_VARIABLE: &str = "STRANDS_BOX_E2E_CREDSD_TOKEN";
+
+/// A fake credsd 0.2 daemon on a Unix socket that answers every connection: `system/health` with
+/// protocol 1, `credential/list` with one credential `github` of `kind`, and `credential/get` with
+/// an access token. It records each method it is asked, in order.
+struct FakeCredsd {
+    socket: std::path::PathBuf,
+    methods: Arc<Mutex<Vec<String>>>,
+    _directory: tempfile::TempDir,
+}
+
+impl FakeCredsd {
+    fn start(kind: &'static str) -> Self {
+        Self::serving(kind, true)
+    }
+
+    /// A fake whose `credential/get` answers `CREDENTIAL_NOT_FOUND` when `serves_get` is false.
+    fn serving(kind: &'static str, serves_get: bool) -> Self {
+        use std::io::BufRead;
+        let directory = tempfile::tempdir().expect("a socket directory");
+        let socket = directory.path().join("credsd.sock");
+        let listener =
+            std::os::unix::net::UnixListener::bind(&socket).expect("bind the fake credsd");
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let seen = methods.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut line = String::new();
+                if std::io::BufReader::new(stream.try_clone().expect("clone the stream"))
+                    .read_line(&mut line)
+                    .is_err()
+                {
+                    continue;
+                }
+                let request: Value = serde_json::from_str(line.trim_end()).unwrap_or_default();
+                let method = request["method"].as_str().unwrap_or_default().to_string();
+                let result = match method.as_str() {
+                    "system/health" => json!({"protocol": 1, "version": "0.0.0-test"}),
+                    "credential/list" => json!({"credentials": [{
+                        "credential": "github", "kind": kind, "source": "static_secret",
+                        "status": "active", "tags": {}
+                    }]}),
+                    _ if !serves_get => {
+                        seen.lock().expect("methods lock").push(method);
+                        let reply = json!({"jsonrpc": "2.0", "id": 1, "error": {
+                            "code": -32000, "message": "x",
+                            "data": {"code": "CREDENTIAL_NOT_FOUND"}
+                        }});
+                        let _ = stream.write_all(format!("{reply}\n").as_bytes());
+                        continue;
+                    }
+                    _ => json!({
+                        "credential": "github",
+                        "material": {"type": "access_token", "token": CREDSD_TOKEN,
+                                     "token_type": "Bearer"},
+                        "expires_at": null
+                    }),
+                };
+                seen.lock().expect("methods lock").push(method);
+                let reply = json!({"jsonrpc": "2.0", "id": 1, "result": result});
+                let _ = stream.write_all(format!("{reply}\n").as_bytes());
+            }
+        });
+        Self {
+            socket,
+            methods,
+            _directory: directory,
+        }
+    }
+
+    fn socket(&self) -> String {
+        self.socket.to_string_lossy().into_owned()
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.methods.lock().expect("methods lock").clone()
+    }
+}
+
+/// Start a box whose `[egress.github]` route reads `credsd://<credential>` as a token from the
+/// daemon at `socket`, and assert that the upstream receives `token` while the workload holds only a
+/// placeholder. Answers the startup output.
+fn a_token_route_reaches_the_upstream(socket: &str, credential: &str, token: &str) -> Output {
+    let upstream = RecordingUpstream::start();
+    let host = "localhost";
+    let request = Request::with_config(
+        "credsd-token",
+        &permit_egress_to(host, upstream.port),
+        &format!(
+            "[egress.github]\ndestinations = [\"{host}:{port}\"]\n\
+             secret.ref = \"credsd://{credential}\"\nsecret.type = \"token\"\n\
+             secret.env = \"{CREDSD_VARIABLE}\"\n",
+            port = upstream.port
+        ),
+    );
+    let trust = request.operator_home().join("company-trust");
+    std::fs::create_dir_all(&trust).expect("a host trust directory");
+    let roots = trust.join("roots.pem");
+    std::fs::write(&roots, &upstream.certificate_pem).expect("the host trust file");
+    let (box_, output) = request
+        .env("CREDSD_SOCKET", socket)
+        .env("SSL_CERT_FILE", roots.to_str().expect("UTF-8"))
+        .attempt();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the box must start: {stderr}");
+    assert!(
+        !stderr.contains("no secret.type"),
+        "a typed route warns not: {stderr}"
+    );
+
+    let record = std::fs::read_to_string(box_.root().join("private/box.toml"))
+        .expect("the box started, so the record is stored");
+    let record: toml::Value = toml::from_str(&record).expect("the record is TOML");
+    assert_eq!(record["version"].as_integer(), Some(43));
+
+    let environment = String::from_utf8_lossy(&box_.run(&["/usr/bin/env"]).stdout).into_owned();
+    let held = environment
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{CREDSD_VARIABLE}=")))
+        .unwrap_or_default();
+    assert!(
+        held.starts_with("strands_box_"),
+        "a placeholder, got {held:?}"
+    );
+    assert!(
+        !environment.contains(token),
+        "the token never enters the workload"
+    );
+
+    let probed = probe(
+        &box_,
+        CREDSD_VARIABLE,
+        &format!("https://{host}:{}/v1/user", upstream.port),
+    );
+    let out = String::from_utf8_lossy(&probed.stdout).into_owned();
+    assert!(out.contains("status=200"), "{probed:?}");
+    assert!(
+        !out.contains(token),
+        "the response reaches the workload scrubbed"
+    );
+    assert_eq!(
+        upstream.authorizations(),
+        [format!("Bearer {token}")],
+        "the upstream receives the daemon's token"
+    );
+    output
+}
+
+/// **A credsd token route attaches the daemon's token and the workload holds only a placeholder.**
+/// The box reads the token once at start, before the workload, and the upstream receives it.
+#[test]
+fn a_credsd_token_reaches_the_upstream_and_the_workload_holds_a_placeholder() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let credsd = FakeCredsd::start("access_token");
+    a_token_route_reaches_the_upstream(&credsd.socket(), "github", CREDSD_TOKEN);
+    let one_run = ["system/health", "credential/list", "credential/get"];
+    assert_eq!(
+        credsd.methods(),
+        one_run.repeat(3),
+        "in each of the three runs, the preflight checks the kind, then the vault reads the token \
+         once"
+    );
+}
+
+/// **A live credsd daemon's token reaches the upstream.** Set `CREDSD_SOCKET`,
+/// `CREDSD_TEST_TOKEN_CREDENTIAL` to an `access_token` credential the daemon serves, and
+/// `CREDSD_TEST_TOKEN` to its value. Skipped when unset.
+#[test]
+fn a_live_credsd_token_reaches_the_upstream() {
+    let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let (Some(socket), Some(credential), Some(token)) = (
+        var("CREDSD_SOCKET"),
+        var("CREDSD_TEST_TOKEN_CREDENTIAL"),
+        var("CREDSD_TEST_TOKEN"),
+    ) else {
+        eprintln!(
+            "skipping: CREDSD_SOCKET, CREDSD_TEST_TOKEN_CREDENTIAL, or CREDSD_TEST_TOKEN is absent"
+        );
+        return;
+    };
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    a_token_route_reaches_the_upstream(&socket, &credential, &token);
+}
+
+/// **A credsd token route with no `secret.env` and `secret.inject = "always"` starts and attaches
+/// the token**, though the workload holds no placeholder: the client's own `Authorization` is
+/// replaced, and the token never reaches the workload.
+#[test]
+fn a_credsd_token_with_no_placeholder_variable_is_attached_to_every_request() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let credsd = FakeCredsd::start("access_token");
+    let upstream = RecordingUpstream::start();
+    let host = "localhost";
+    let request = Request::with_config(
+        "credsd-always",
+        &permit_egress_to(host, upstream.port),
+        &format!(
+            "[egress.github]\ndestinations = [\"{host}:{port}\"]\n\
+             secret.ref = \"credsd://github\"\nsecret.type = \"token\"\n\
+             secret.inject = \"always\"\n",
+            port = upstream.port
+        ),
+    );
+    let trust = request.operator_home().join("company-trust");
+    std::fs::create_dir_all(&trust).expect("a host trust directory");
+    let roots = trust.join("roots.pem");
+    std::fs::write(&roots, &upstream.certificate_pem).expect("the host trust file");
+    let (box_, output) = request
+        .env("CREDSD_SOCKET", &credsd.socket())
+        .env("SSL_CERT_FILE", roots.to_str().expect("UTF-8"))
+        .attempt();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the box must start: {stderr}");
+
+    // The probe sends `Authorization: Bearer <the variable's value>`; with no placeholder variable,
+    // it sends the workload's own `HOME`, which the gateway replaces.
+    let output = probe(
+        &box_,
+        "HOME",
+        &format!("https://{host}:{}/v1/user", upstream.port),
+    );
+    let out = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(out.contains("status=200"), "{output:?}");
+    assert_eq!(
+        upstream.authorizations(),
+        [format!("Bearer {CREDSD_TOKEN}")],
+        "the upstream receives the daemon's token"
+    );
+}
+
+/// **A token route whose credsd credential is AWS credentials stops the box before the
+/// workload**, naming both kinds and the key that fixes it.
+#[test]
+fn a_credsd_token_route_whose_credential_is_aws_stops_the_box() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let credsd = FakeCredsd::start("session_credentials");
+    let (_, output) = Request::with_config(
+        "credsd-token-kind",
+        &permit_egress_to("api.github.com", 443),
+        "[egress.github]\ndestinations = [\"api.github.com\"]\n\
+         secret.ref = \"credsd://github\"\nsecret.type = \"token\"\nsecret.inject = \"always\"\n",
+    )
+    .env("CREDSD_SOCKET", &credsd.socket())
+    .attempt();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the run must refuse: {stderr}");
+    assert!(
+        stderr.contains(
+            r#"credsd credential "github" is "session_credentials", but a route that reads it expects "access_token""#
+        ) && stderr.contains(r#"secret.type = "aws""#),
+        "{stderr}"
+    );
+    assert!(
+        !credsd
+            .methods()
+            .iter()
+            .any(|method| method == "credential/get"),
+        "the box read no token: {:?}",
+        credsd.methods()
+    );
+}
+
+/// **A token that credsd does not serve stops the box before the workload**, and the refusal names
+/// the route's host and the credential.
+#[test]
+fn a_credsd_token_that_does_not_resolve_stops_the_box_naming_host_and_credential() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let credsd = FakeCredsd::serving("access_token", false);
+    let (_, output) = Request::with_config(
+        "credsd-token-missing",
+        &permit_egress_to("api.github.com", 443),
+        "[egress.github]\ndestinations = [\"api.github.com\"]\n\
+         secret.ref = \"credsd://github\"\nsecret.type = \"token\"\nsecret.inject = \"always\"\n",
+    )
+    .env("CREDSD_SOCKET", &credsd.socket())
+    .attempt();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the run must refuse: {stderr}");
+    assert!(
+        stderr.contains("credential for api.github.com did not resolve")
+            && stderr.contains(r#"credsd has no credential "github""#),
+        "{stderr}"
+    );
+}
+
+/// **A credsd route with no `secret.type` warns once at start** and still signs as AWS.
+#[test]
+fn an_untyped_credsd_route_warns_at_start() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let credsd = FakeCredsd::start("session_credentials");
+    let (_, output) = Request::with_config(
+        "credsd-untyped",
+        &permit_egress_to("bedrock-runtime.us-west-2.amazonaws.com", 443),
+        "[egress.model]\ndestinations = [\"bedrock-runtime.us-west-2.amazonaws.com\"]\n\
+         secret.ref = \"credsd://github\"\n",
+    )
+    .env("CREDSD_SOCKET", &credsd.socket())
+    .attempt();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let warning = "strands-box: warning[B0214]: [egress.model] reads credsd://github with no \
+                   secret.type, so the box signs it with AWS credentials";
+    assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+}
+
+/// **A root the host trusts reaches an upstream the built-in roots refuse.** The box process runs
+/// with `SSL_CERT_FILE` naming the upstream's certificate, as a host behind a TLS-inspecting proxy
+/// names the company root, so the gateway completes the upstream handshake and sends the secret.
+#[test]
+fn a_root_the_host_trusts_reaches_the_upstream() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let upstream = RecordingUpstream::start();
+    let host = "localhost";
+    let request = Request::with_config(
+        "host-trust",
+        &permit_egress_to(host, upstream.port),
+        &target(&format!("{host}:{}", upstream.port)),
+    );
+    let trust = request.operator_home().join("company-trust");
+    std::fs::create_dir_all(&trust).expect("a host trust directory");
+    let roots = trust.join("roots.pem");
+    std::fs::write(&roots, &upstream.certificate_pem).expect("the host trust file");
+    let box_ = request
+        .env(SECRET_VARIABLE, REAL_SECRET)
+        .env("SSL_CERT_FILE", roots.to_str().expect("UTF-8"))
+        .expect();
+
+    let output = probe(
+        &box_,
+        SECRET_VARIABLE,
+        &format!("https://{host}:{}/v1/charge", upstream.port),
+    );
+    let out = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        out.contains("status=200"),
+        "a root the host trusts must reach the upstream: stdout={out:?} stderr={stderr:?}"
+    );
+    assert_eq!(
+        upstream.authorizations(),
+        [format!("Bearer {REAL_SECRET}")],
+        "the upstream receives the real secret"
+    );
+    assert!(
+        stderr.contains("root certificates from this host's trust store"),
+        "the run discloses the host trust: {stderr:?}"
+    );
+    assert!(
+        !out.contains(REAL_SECRET) && !stderr.contains(REAL_SECRET),
+        "the real secret must never appear inside the box: {out:?} / {stderr:?}"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// A route with several credentials, and one credential under several names.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// A second variable that holds the placeholder of [`SECRET_VARIABLE`]'s credential.
+const ALIAS_VARIABLE: &str = "STRANDS_BOX_E2E_TOKEN_ALIAS";
+
+/// The second real secret of a route with two credentials.
+const APP_SECRET: &str = "app_e2e_realsecret_7d1a";
+
+/// The variable the second credential reads.
+const APP_VARIABLE: &str = "STRANDS_BOX_E2E_APP_TOKEN";
+
+/// A box whose gateway trusts `upstream`, holding both real secrets in the operator environment.
+fn trusting(name: &str, upstream: &RecordingUpstream, config: &str) -> Configured {
+    let request = Request::with_config(name, &permit_egress_to("localhost", upstream.port), config);
+    let trust = request.operator_home().join("company-trust");
+    std::fs::create_dir_all(&trust).expect("a host trust directory");
+    let roots = trust.join("roots.pem");
+    std::fs::write(&roots, &upstream.certificate_pem).expect("the host trust file");
+    request
+        .env(SECRET_VARIABLE, REAL_SECRET)
+        .env(APP_VARIABLE, APP_SECRET)
+        .env("SSL_CERT_FILE", roots.to_str().expect("UTF-8"))
+        .expect()
+}
+
+/// The status a request carrying `headers` gets, where each is `name=VARIABLE` or `name:literal`.
+fn status_with_headers(box_: &Configured, port: u16, headers: &[&str]) -> String {
+    let url = format!("https://localhost:{port}/v1/charge");
+    let mut argv = vec![env!("CARGO_BIN_EXE_box-egress-probe"), "headers", &url];
+    argv.extend_from_slice(headers);
+    let output = box_.run(&argv);
+    let out = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    for secret in [REAL_SECRET, APP_SECRET] {
+        assert!(
+            !out.contains(secret) && !stderr.contains(secret),
+            "a real secret must never appear inside the box: {out:?} / {stderr:?}"
+        );
+    }
+    out.lines()
+        .find_map(|line| line.strip_prefix("status="))
+        .unwrap_or_else(|| panic!("the probe reports a status: {out:?} / {stderr:?}"))
+        .to_string()
+}
+
+/// Two credentials of one route, each in its own header; the second is optional when `optional`.
+fn two_headers(port: u16, optional: bool) -> String {
+    let required = if optional { "required = false\n" } else { "" };
+    format!(
+        "[egress.dd]\ndestinations = [\"localhost:{port}\"]\n\
+         [egress.dd.credential.api_key]\nref = \"env://{SECRET_VARIABLE}\"\nheader = \"x-api-key\"\n\
+         [egress.dd.credential.app_key]\nref = \"env://{APP_VARIABLE}\"\nheader = \"x-app-key\"\n\
+         {required}"
+    )
+}
+
+/// **One credential under two variable names reaches the destination (#175).** Each variable
+/// holds the one placeholder, and a request carrying it from either gets the real secret attached.
+#[test]
+fn one_credential_under_two_variable_names_reaches_the_destination() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let upstream = RecordingUpstream::start();
+    let box_ = trusting(
+        "two-names",
+        &upstream,
+        &format!(
+            "[egress.a]\ndestinations = [\"localhost:{}\"]\nsecret.ref = \"env://{SECRET_VARIABLE}\"\n\
+             secret.env = [\"{SECRET_VARIABLE}\", \"{ALIAS_VARIABLE}\"]\n",
+            upstream.port
+        ),
+    );
+    let url = format!("https://localhost:{}/v1/charge", upstream.port);
+    for variable in [SECRET_VARIABLE, ALIAS_VARIABLE] {
+        let output = probe(&box_, variable, &url);
+        let out = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(out.contains("status=200"), "{variable}: {output:?}");
+        assert!(!out.contains(REAL_SECRET), "{out:?}");
+    }
+    assert_eq!(
+        upstream.authorizations(),
+        [
+            format!("Bearer {REAL_SECRET}"),
+            format!("Bearer {REAL_SECRET}")
+        ],
+        "the upstream receives the real secret from either name"
+    );
+}
+
+/// **Two credentials in two headers on one destination are each swapped in.**
+#[test]
+fn two_credentials_in_two_headers_on_one_destination_are_each_swapped_in() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let upstream = RecordingUpstream::start();
+    let box_ = trusting("two-headers", &upstream, &two_headers(upstream.port, false));
+    let status = status_with_headers(
+        &box_,
+        upstream.port,
+        &[
+            &format!("x-api-key={SECRET_VARIABLE}"),
+            &format!("x-app-key={APP_VARIABLE}"),
+        ],
+    );
+    assert_eq!(status, "200");
+    assert_eq!(
+        upstream.header_values("x-api-key"),
+        [Some(REAL_SECRET.to_string())]
+    );
+    assert_eq!(
+        upstream.header_values("x-app-key"),
+        [Some(APP_SECRET.to_string())]
+    );
+}
+
+/// **A wrong placeholder is refused, a missing required credential is refused, and a missing
+/// optional credential is forwarded without it.**
+#[test]
+fn a_wrong_or_missing_required_placeholder_is_refused_and_a_missing_optional_one_is_forwarded() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let upstream = RecordingUpstream::start();
+    let box_ = trusting("optional", &upstream, &two_headers(upstream.port, true));
+    let api = format!("x-api-key={SECRET_VARIABLE}");
+    let app = format!("x-app-key={APP_VARIABLE}");
+    let cases: [(&str, &[&str], &str); 4] = [
+        ("the optional credential is absent", &[&api], "200"),
+        ("the required credential is absent", &[&app], "403"),
+        (
+            "the required placeholder is wrong",
+            &["x-api-key:strands_box_wrong", &app],
+            "403",
+        ),
+        (
+            "the optional placeholder is wrong",
+            &[&api, "x-app-key:strands_box_wrong"],
+            "403",
+        ),
+    ];
+    for (case, headers, expected) in cases {
+        assert_eq!(
+            status_with_headers(&box_, upstream.port, headers),
+            expected,
+            "{case}"
+        );
+    }
+    // Only the first case reached the upstream, with the required credential and nothing else.
+    assert_eq!(
+        upstream.header_values("x-api-key"),
+        [Some(REAL_SECRET.to_string())]
+    );
+    assert_eq!(upstream.header_values("x-app-key"), [None]);
+}
+
+/// **A single-credential route refuses a request that carries no placeholder.**
+#[test]
+fn a_single_credential_route_refuses_a_request_without_its_placeholder() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let upstream = RecordingUpstream::start();
+    let box_ = trusting(
+        "single",
+        &upstream,
+        &target(&format!("localhost:{}", upstream.port)),
+    );
+    assert_eq!(status_with_headers(&box_, upstream.port, &[]), "403");
+    assert_eq!(
+        status_with_headers(
+            &box_,
+            upstream.port,
+            &["Authorization:Bearer not-a-placeholder"],
+        ),
+        "403",
+        "a value that is no placeholder is refused"
+    );
+    assert!(
+        upstream.authorizations().is_empty(),
+        "nothing reached the upstream"
+    );
+}
+
+/// The `main` build that `STRANDS_BOX_BASE_BINARY` names, or `None` after a `skipping:` line that
+/// names the `check` that did not run, as `scripts/check-linux-test-output.py` expects it.
+fn base_build(check: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("STRANDS_BOX_BASE_BINARY");
+    if path.is_none() {
+        eprintln!(
+            "skipping: STRANDS_BOX_BASE_BINARY names no build of main, so {check} did not run"
+        );
+    }
+    path.map(Into::into)
+}
+
+/// Run `script` as the workload of `box_` under the build at `binary`.
+fn run_under(binary: &std::path::Path, box_: &Configured, script: &str) -> Output {
+    box_.write_command("/bin/bash");
+    Command::new(binary)
+        .arg("run")
+        .arg("--config")
+        .arg(box_.config())
+        .args(["--", "-c", script])
+        .env("HOME", box_.operator_home())
+        .env(SECRET_VARIABLE, REAL_SECRET)
+        .env(APP_VARIABLE, APP_SECRET)
+        .output()
+        .expect("spawn the base build")
+}
+
+/// **An old-format box that this build configured runs under the `main` build, and stores the
+/// record `main` stores.** `main` refuses a record whose version or content it would not store.
+#[test]
+fn an_old_format_box_configured_by_this_build_runs_under_the_main_build() {
+    let Some(base) = base_build("the old-format round trip") else {
+        return;
+    };
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let box_ = Request::with_config(
+        "old-format",
+        &permit_egress_to("localhost", 443),
+        &target("localhost:443"),
+    )
+    .env(SECRET_VARIABLE, REAL_SECRET)
+    .env(APP_VARIABLE, APP_SECRET)
+    .expect();
+    let stored = stored_record(&box_);
+    assert!(!stored.contains("credential"), "{stored}");
+    let output = run_under(&base, &box_, "printf 'READY\\n'");
+    assert_ran(&output);
+    // `run_under` sets the agent's command to a shell, and `run` stores the command it ran.
+    assert_eq!(
+        stored_record(&box_),
+        stored.replace("\"/usr/bin/true\"", "\"/bin/bash\""),
+        "main keeps the record as stored, apart from the command this test runs"
+    );
+}
+
+/// **A new-format box is refused by the `main` build.** Each new key is refused before the
+/// workload starts, rather than run with a credential dropped.
+#[test]
+fn a_new_format_box_is_refused_by_the_main_build() {
+    let Some(base) = base_build("the new-format refusal") else {
+        return;
+    };
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let configs = [
+        two_headers(443, false),
+        format!(
+            "[egress.a]\ndestinations = [\"localhost:443\"]\nsecret.ref = \"env://{SECRET_VARIABLE}\"\n\
+             secret.env = [\"{SECRET_VARIABLE}\", \"{ALIAS_VARIABLE}\"]\n"
+        ),
+        format!("{}secret.required = true\n", target("localhost:443")),
+    ];
+    for (at, config) in configs.iter().enumerate() {
+        let box_ = Request::with_config(
+            &format!("new-format-{at}"),
+            &permit_egress_to("localhost", 443),
+            config,
+        )
+        .env(SECRET_VARIABLE, REAL_SECRET)
+        .env(APP_VARIABLE, APP_SECRET)
+        .expect();
+        assert!(stored_record(&box_).contains("version = 46"), "{config}");
+        let output = run_under(&base, &box_, "printf 'NEVER\\n'");
+        assert!(!output.status.success(), "{config}: {output:?}");
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("NEVER"),
+            "{config}: main ran the workload: {output:?}"
+        );
+    }
+}
+
+/// **A writable grant over the host trust the gateway reads stops the box.** Otherwise one run's
+/// workload could add a root that a later run's gateway trusts.
+#[test]
+fn a_writable_grant_over_host_trust_is_refused() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let request = Request::with_config(
+        "host-trust-writable",
+        &permit_egress_to("localhost", 443),
+        "",
+    );
+    // The fixture grants the agent read and write over its home.
+    let roots = request.operator_home().join("agent-home/roots.pem");
+    std::fs::create_dir_all(roots.parent().expect("a parent")).expect("the agent home");
+    std::fs::write(&roots, "").expect("a host trust file");
+    let (box_, output) = request
+        .env("SSL_CERT_FILE", roots.to_str().expect("UTF-8"))
+        .attempt();
+    assert_refused(&box_, &output, &["SSL_CERT_FILE", "agent-home"]);
+}
+
+/// The gateway serves only a caller that presents this run's token, whatever the route.
+///
+/// An `inject = "always"` route attaches its secret with no placeholder, so the token is the only
+/// proof that a request comes from the box. The probe is the workload, so its requests without the
+/// box's proxy credentials stand for a process outside the box that found the gateway's port. The
+/// request with no credentials is also what a client such as `git` sends before the challenge, so
+/// it leaves no record. The request with other credentials leaves the one denial.
+#[test]
+fn a_caller_without_the_runs_token_is_challenged_and_other_credentials_are_recorded() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let upstream = RecordingUpstream::start();
+    let authority = format!("localhost:{}", upstream.port);
+    let box_ = box_with_credentials(
+        "caller-token",
+        &permit_egress_to("localhost", upstream.port),
+        &format!("{}secret.inject = \"always\"\n", target(&authority)),
+    );
+
+    let output = box_.run(&[
+        env!("CARGO_BIN_EXE_box-egress-probe"),
+        "caller-check",
+        &authority,
+    ]);
+
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "without_credentials: status=407 challenge=Basic realm=\"strands-box\"\n\
+         with_other_credentials: status=407 challenge=Basic realm=\"strands-box\"\n\
+         with_credentials: status=200 challenge=none\n",
+        "{output:?}"
+    );
+    let records = std::fs::read_to_string(box_.root().join("private/telemetry/records.jsonl"))
+        .expect("the box's decision records");
+    assert_eq!(
+        denied_decisions(&records),
+        [[
+            "net:connect".to_string(),
+            authority,
+            "the caller presented proxy credentials that are not this box's, and the gateway \
+             serves only the processes of its own box"
+                .to_string(),
+        ]],
+        "the caller with other credentials leaves the one denial: {records}"
+    );
+}
+
+/// Each deny decision in `records`: its action, resource, and reason.
+fn denied_decisions(records: &str) -> Vec<[String; 3]> {
+    let mut denied = Vec::new();
+    for line in records.lines() {
+        let batch: Value = serde_json::from_str(line).expect("OTLP batch");
+        for resource in batch["resourceLogs"].as_array().into_iter().flatten() {
+            for scope in resource["scopeLogs"].as_array().into_iter().flatten() {
+                for record in scope["logRecords"].as_array().into_iter().flatten() {
+                    let attribute = |name: &str| {
+                        record["attributes"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|attribute| attribute["key"] == name)
+                            .and_then(|attribute| attribute["value"]["stringValue"].as_str())
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    if attribute("strands.box.policy.verdict") == "deny" {
+                        denied.push(
+                            ["action", "resource", "reason"]
+                                .map(|name| attribute(&format!("strands.box.policy.{name}"))),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    denied
 }
 
 /// The workload's own environment holds a phantom of the minted form, never the secret.
@@ -1781,6 +2915,121 @@ fn a_credential_binding_does_not_grant_reachability() {
     assert!(!out.contains(REAL_SECRET));
 }
 
+/// A plain-HTTP service on the surrounding OS's loopback that records the `Authorization` header
+/// of each request.
+struct LoopbackService {
+    port: u16,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl LoopbackService {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback service");
+        let port = listener.local_addr().expect("service addr").port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let authorization = head
+                    .lines()
+                    .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                    .and_then(|line| line.split_once(':'))
+                    .map(|(_, value)| value.trim().to_string())
+                    .unwrap_or_else(|| "<absent>".to_string());
+                recorded.lock().expect("service lock").push(authorization);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        Self { port, seen }
+    }
+
+    fn authorizations(&self) -> Vec<String> {
+        self.seen.lock().expect("service lock").clone()
+    }
+}
+
+/// A workload script that sends one plain `GET` for `http://host.box.internal:<port>/` to the
+/// gateway with Bash's own socket, carrying the phantom, and prints the status line.
+fn plain_get_to_host_loopback(port: u16) -> String {
+    format!(
+        r#"{gateway_client}
+exec 3<>"/dev/tcp/$gateway_host/$gateway_port"
+printf 'GET http://host.box.internal:{port}/v1/models HTTP/1.1\r\nHost: host.box.internal:{port}\r\n%sAuthorization: Bearer %s\r\nConnection: close\r\n\r\n' "$proxy_authorization" "${SECRET_VARIABLE}" >&3
+IFS= read -r status <&3; printf 'status=%s\n' "${{status%$'\r'}}""#,
+        gateway_client = fixture::BASH_GATEWAY_CLIENT
+    )
+}
+
+/// `host.box.internal` reaches the operator's loopback only on the port a policy permits, and a
+/// route that names it exactly adds its secret over plain HTTP.
+#[test]
+fn reserved_name_reaches_permitted_port_with_secret() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let permitted = LoopbackService::start();
+    let refused = LoopbackService::start();
+    let box_ = box_with_credentials(
+        "host-loopback",
+        &permit_egress_to("host.box.internal", permitted.port),
+        &format!(
+            "[egress.a]\ndestinations = [\"host.box.internal:{}\", \"host.box.internal:{}\"]\n\
+             secret.ref = \"env://{SECRET_VARIABLE}\"\n",
+            permitted.port, refused.port
+        ),
+    );
+
+    let output = workload(
+        &box_,
+        &format!(
+            "{}\n{}",
+            plain_get_to_host_loopback(permitted.port),
+            plain_get_to_host_loopback(refused.port)
+        ),
+    );
+    assert_ran(&output);
+    assert_eq!(
+        stdout(&output),
+        "status=HTTP/1.1 200 OK\nstatus=HTTP/1.1 403 Forbidden",
+        "the permitted port answers, and another port is refused: {output:?}"
+    );
+    assert_eq!(
+        permitted.authorizations(),
+        vec![format!("Bearer {REAL_SECRET}")],
+        "the service on the operator's loopback receives the real secret"
+    );
+    assert!(
+        refused.authorizations().is_empty(),
+        "a port no permit names is never dialed: {:?}",
+        refused.authorizations()
+    );
+    assert!(
+        !format!("{output:?}").contains(REAL_SECRET),
+        "the real secret never enters the box: {output:?}"
+    );
+}
+
+/// A secret on `host.box.internal` with no port is refused before the box starts, because the
+/// plain request would carry the real secret to whatever process holds the port.
+#[test]
+fn reserved_name_secret_needs_a_port() {
+    let (box_, output) = attempt_configure(
+        "host-loopback-no-port",
+        &permit_egress_to("host.box.internal", 80),
+        &target("host.box.internal"),
+    );
+    assert_refused(&box_, &output, &["host.box.internal", "with no port"]);
+}
+
 #[test]
 fn policy_explanations_reach_the_contained_http_and_remote_mcp_workload() {
     if !fixture::namespace_launcher_is_usable() {
@@ -1902,7 +3151,22 @@ fn span_attribute<'a>(span: &'a Value, name: &str) -> &'a str {
 fn recorded_policy_spans(box_: &Configured) -> Vec<Value> {
     let records = std::fs::read_to_string(box_.root().join("private/telemetry/records.jsonl"))
         .expect("the real collector's records");
+    // The default file reveals no tool-call value anywhere, and no decision or span carries one.
     assert!(!records.contains("unrelated-private-payload"));
+    let mut decision_text = String::new();
+    for line in records.lines() {
+        let mut batch: Value = serde_json::from_str(line).expect("OTLP batch");
+        for resource in batch["resourceLogs"].as_array_mut().into_iter().flatten() {
+            if let Some(scopes) = resource["scopeLogs"].as_array_mut() {
+                scopes.retain(|scope| scope["scope"]["name"] != "strands-box.mcp");
+            }
+        }
+        decision_text.push_str(&batch.to_string());
+    }
+    assert!(
+        !decision_text.contains("unrelated-private-payload"),
+        "a decision or span must not carry a tool call's arguments"
+    );
     let mut spans = Vec::new();
     let mut logs = Vec::new();
     for line in records.lines() {
@@ -2539,6 +3803,12 @@ when { context.input.text == "denied" };"#,
     }
     let spans = recorded_policy_spans(&box_);
     assert_eq!(spans.len(), 8, "{spans:#?}");
+    // The default file names no signal, so it takes no tool call, whose values are in clear text.
+    let tools = tool_records(&box_.root().join("private/telemetry/records.jsonl"));
+    assert!(
+        tools.is_empty(),
+        "the default file holds no tool-call record: {tools:#?}"
+    );
     let mut request_ids = std::collections::HashSet::new();
     for (index, frame) in frames.iter().enumerate() {
         let id = frame["id"]
@@ -3070,4 +4340,186 @@ unless temporal { formerly within 1h ( demo::Action::"verify"::response{
         4,
         "the refused echo never reached origin"
     );
+
+    // No target names mcp_tool_calls, so the default file holds no tool-call record at all.
+    let tools = tool_records(&box_.root().join("private/telemetry/records.jsonl"));
+    assert!(tools.is_empty(), "{tools:#?}");
+}
+
+/// A target that names `mcp_tool_calls` in `box.toml` receives each call's arguments and output in
+/// clear text over http, joined to the call by its JSON-RPC id, with how each call that ran ended.
+#[test]
+fn a_target_naming_tool_calls_receives_each_remote_call_in_clear_text() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let upstream = TraceUpstream::start();
+    let box_ = Request::with_config(
+        "remote-tool-calls",
+        r#"permit(principal, action == Box::Action::"net:connect", resource);
+permit(principal, action == Box::Action::"http:request", resource);
+permit(principal, action == Box::Action::"mcp:call", resource)
+when { context.input.server == "demo" };"#,
+        &format!(
+            "[mcp.demo]\ntype = \"http\"\ndestinations = [\"{}\"]\n\n\
+             [telemetry.local]\nkind = \"file\"\n\
+             destination = \"{}/private/telemetry/tools.jsonl\"\n\
+             include = [\"deny\", \"permit\", \"mcp_tool_calls\"]\n",
+            upstream.authority,
+            fixture::BOX_DIR
+        ),
+    )
+    .expect();
+    let frame = |id: &str, method: &str, tool: &str, text: Option<&str>| {
+        let params = match text {
+            Some(text) => json!({"name": tool, "arguments": {"text": text}}),
+            None => json!({}),
+        };
+        json!({
+            "url": format!("http://{}/mcp", upstream.authority),
+            "headers": {},
+            "body": {"jsonrpc": "2.0", "id": id, "method": method, "params": params}
+        })
+    };
+    let statuses: Vec<u64> = trace_probe(
+        &box_,
+        &json!([
+            frame("list", "tools/list", "", None),
+            frame("v1", "tools/call", "verify", Some("sse-yes")),
+            frame("e1", "tools/call", "echo", Some("echo-private-text")),
+            // An argument the tool's schema does not declare, so policy refuses the call.
+            json!({
+                "url": format!("http://{}/mcp", upstream.authority),
+                "headers": {},
+                "body": {"jsonrpc": "2.0", "id": "e2", "method": "tools/call", "params": {
+                    "name": "echo",
+                    "arguments": {"text": "refused-text", "extra": 1}
+                }}
+            }),
+        ]),
+    )
+    .iter()
+    .map(|reply| reply["status"].as_u64().expect("a status"))
+    .collect();
+    assert_eq!(statuses, [200, 200, 200, 403]);
+    upstream.finish();
+
+    let tools = tool_records(&box_.root().join("private/telemetry/tools.jsonl"));
+    let record = |event: &str, id: &str| {
+        tools.iter().find(|(name, attributes)| {
+            name == event
+                && attributes
+                    .iter()
+                    .any(|(key, value)| key == "jsonrpc.request.id" && value == id)
+        })
+    };
+    let value = |event: &str, id: &str, key: &str| {
+        record(event, id).and_then(|(_, attributes)| {
+            attributes
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+        })
+    };
+    for (id, text) in [
+        ("v1", "sse-yes"),
+        ("e1", "echo-private-text"),
+        ("e2", "refused-text"),
+    ] {
+        assert_eq!(
+            value(
+                "strands.box.mcp.tool.call",
+                id,
+                "strands.box.mcp.tool.arguments.text"
+            )
+            .as_deref(),
+            Some(text),
+            "call {id} states its argument in clear text: {tools:#?}"
+        );
+    }
+    assert_eq!(
+        value(
+            "strands.box.mcp.tool.completion",
+            "v1",
+            "strands.box.mcp.tool.output.verified"
+        )
+        .as_deref(),
+        Some("true"),
+        "a streamed reply's own answer arrives: {tools:#?}"
+    );
+    for id in ["v1", "e1"] {
+        assert_eq!(
+            value(
+                "strands.box.mcp.tool.completion",
+                id,
+                "strands.box.mcp.tool.reply"
+            )
+            .as_deref(),
+            Some("result"),
+            "call {id} states how it ended: {tools:#?}"
+        );
+    }
+    assert!(
+        record("strands.box.mcp.tool.completion", "e2").is_none(),
+        "the refused call never ran, so it has no completion: {tools:#?}"
+    );
+}
+
+/// Every `strands-box.mcp` log record in a records file, as its event name and string attributes.
+fn tool_records(path: &std::path::Path) -> Vec<(String, Vec<(String, String)>)> {
+    let text = std::fs::read_to_string(path).expect("read the drained telemetry");
+    let mut records = Vec::new();
+    for line in text.lines() {
+        let request: serde_json::Value =
+            serde_json::from_str(line).expect("a telemetry line is one OTLP request");
+        for resource in request["resourceLogs"].as_array().into_iter().flatten() {
+            for scope in resource["scopeLogs"].as_array().into_iter().flatten() {
+                if scope["scope"]["name"] != "strands-box.mcp" {
+                    continue;
+                }
+                for record in scope["logRecords"].as_array().into_iter().flatten() {
+                    records.push((
+                        record["eventName"].as_str().unwrap_or_default().to_string(),
+                        record["attributes"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|attribute| {
+                                let Some(key) = attribute["key"].as_str() else {
+                                    return Vec::new();
+                                };
+                                if let Some(text) = attribute["value"]["stringValue"].as_str() {
+                                    return vec![(key.to_string(), text.to_string())];
+                                }
+                                attribute["value"]["kvlistValue"]["values"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|field| {
+                                        let value = &field["value"];
+                                        let text = value["stringValue"]
+                                            .as_str()
+                                            .map(str::to_string)
+                                            .or_else(|| {
+                                                value["boolValue"]
+                                                    .as_bool()
+                                                    .map(|flag| flag.to_string())
+                                            })
+                                            .or_else(|| {
+                                                value["intValue"].as_str().map(str::to_string)
+                                            })
+                                            .or_else(|| {
+                                                value["doubleValue"].as_f64().map(|n| n.to_string())
+                                            })?;
+                                        Some((format!("{key}.{}", field["key"].as_str()?), text))
+                                    })
+                                    .collect()
+                            })
+                            .collect(),
+                    ));
+                }
+            }
+        }
+    }
+    records
 }
